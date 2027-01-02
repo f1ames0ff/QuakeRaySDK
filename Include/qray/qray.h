@@ -527,6 +527,42 @@ typedef struct QrUpdateTexCoordsInfo
     const void      *pTexCoordLayerData[3];
 } QrUpdateTexCoordsInfo;
 
+typedef enum QrGeometryMaterialUpdateFlagBits
+{
+    QR_GEOMETRY_MATERIAL_UPDATE_MATERIALS_BIT    = 1 << 0,
+    QR_GEOMETRY_MATERIAL_UPDATE_COLORS_BIT       = 1 << 1,
+    QR_GEOMETRY_MATERIAL_UPDATE_PBR_SCALARS_BIT  = 1 << 2,
+    QR_GEOMETRY_MATERIAL_UPDATE_FLAGS_BIT        = 1 << 3,
+    QR_GEOMETRY_MATERIAL_UPDATE_SUBSURFACE_BIT   = 1 << 4,
+    QR_GEOMETRY_MATERIAL_UPDATE_WATER_PARAMS_BIT = 1 << 5,
+    QR_GEOMETRY_MATERIAL_UPDATE_ALL_BITS         = 0x3Fu,
+} QrGeometryMaterialUpdateFlagBits;
+typedef QrFlags QrGeometryMaterialUpdateFlags;
+
+typedef struct QrGeometryMaterialUpdateInfo
+{
+    uint64_t                        staticUniqueID;
+    QrGeometryMaterialUpdateFlags   updateMask;
+
+    QrGeometryUploadFlags           flags;
+    QrGeometryPassThroughType       passThroughType;
+
+    QrFloat4D                       layerColors[3];
+    QrGeometryMaterialBlendType     layerBlendingTypes[3];
+
+    float                           defaultRoughness;
+    float                           defaultMetallicity;
+    float                           defaultEmission;
+
+    QrLayeredMaterial               geomMaterial;
+
+    QrFloat3D                       subsurfaceColor;
+    float                           subsurfaceRadius;
+    float                           subsurfaceStrength;
+
+    QrWaterMaterialParams           waterParams;
+} QrGeometryMaterialUpdateInfo;
+
 typedef enum QrUploadLane
 {
     QR_UPLOAD_LANE_UNATTRIBUTED = 0,
@@ -616,6 +652,15 @@ QRAPI QrResult QRCONV qrUpdateGeometryTransform(
 QRAPI QrResult QRCONV qrUpdateGeometryTexCoords(
     QrInstance                              qrInstance,
     const QrUpdateTexCoordsInfo             *pUpdateInfo);
+
+QRAPI QrResult QRCONV qrUpdateGeometryMaterial(
+    QrInstance                              qrInstance,
+    const QrGeometryMaterialUpdateInfo      *pUpdateInfo);
+
+QRAPI QrResult QRCONV qrUpdateGeometryMaterials(
+    QrInstance                              qrInstance,
+    uint32_t                                count,
+    const QrGeometryMaterialUpdateInfo      *pUpdateInfos);
 
 QRAPI QrResult QRCONV qrBeginStaticGeometries(
     QrInstance                          qrInstance);
@@ -1546,6 +1591,16 @@ QRAPI QrResult QRCONV qrChangeAnimatedMaterialFrame(
 QRAPI QrResult QRCONV qrUpdateMaterialContents(
     QrInstance                          qrInstance,
     const QrMaterialUpdateInfo          *pUpdateInfo);
+
+/* Replaces all texture channels of an existing non-animated material in-place
+   while keeping its QrMaterial handle stable. Supports resolution changes
+   (e.g. 2x/4x upscale) and adding/removing RME or normal channels without
+   re-uploading static geometry. Old GPU images are retired safely after
+   in-flight frames complete. */
+QRAPI QrResult QRCONV qrReplaceMaterialContents(
+    QrInstance                          qrInstance,
+    QrMaterial                          targetMaterial,
+    const QrMaterialCreateInfo          *pCreateInfo);
 
 QRAPI QrResult QRCONV qrCanUpdateMaterialContents(
     QrInstance                          qrInstance,

@@ -137,12 +137,18 @@ uint32_t TextureUploader::GetMipmapCount(const QrExtent2D &size, const UploadInf
     return std::min(widthLevelCount, heightLevelCount) + 1;
 }
 
-void TextureUploader::PrepareMipmaps(VkCommandBuffer cmd, VkImage image, uint32_t baseWidth, uint32_t baseHeight, uint32_t mipmapCount, uint32_t layerCount)
+void TextureUploader::PrepareMipmaps(VkCommandBuffer cmd, VkImage image, uint32_t baseWidth, uint32_t baseHeight, uint32_t mipmapCount, uint32_t layerCount, bool isUpdate)
 {
     if (mipmapCount <= 1)
     {
         return;
     }
+
+    const VkAccessFlags srcAccess = isUpdate ? VK_ACCESS_SHADER_READ_BIT : 0;
+    const VkPipelineStageFlags srcStage = isUpdate
+        ? (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+        : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
 
     uint32_t mipWidth = baseWidth;
     uint32_t mipHeight = baseHeight;
@@ -162,9 +168,9 @@ void TextureUploader::PrepareMipmaps(VkCommandBuffer cmd, VkImage image, uint32_
 
         Utils::BarrierImage(
             cmd, image,
-            0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            srcAccess, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            srcStage, VK_PIPELINE_STAGE_TRANSFER_BIT,
             mipRange);
 
         VkImageBlit blit{};
@@ -346,7 +352,8 @@ void TextureUploader::PrepareImage(VkImage image, VkBuffer staging[], const Uplo
                 curStageMask, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 firstMipmap);
 
-            PrepareMipmaps(cmd, image, size.width, size.height, mipmapCount, layerCount);
+            PrepareMipmaps(cmd, image, size.width, size.height, mipmapCount, layerCount,
+                           prepareType == ImagePrepareType::UPDATE);
 
             curLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         }

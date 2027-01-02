@@ -70,19 +70,11 @@ public:
     void DestroyFramebufferImage(VkImage image);
 
 private:
-    void CreateTexturesStagingPool();
-    void CreateTexturesFinalPool();
-
-private:
     VkDevice device;
     std::shared_ptr<PhysicalDevice> physDevice;
 
     VmaAllocator allocator;
 
-    VmaPool texturesStagingPool;
-    VmaPool texturesFinalPool;
-
-    bool isAmd;
     bool hasSharedQueueFamilies = false;
     uint32_t sharedQueueFamilies[2] = {};
 

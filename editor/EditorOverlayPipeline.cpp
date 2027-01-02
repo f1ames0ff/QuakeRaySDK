@@ -1912,6 +1912,33 @@ bool EditorOverlayCache::InvalidateImage(QrInstance instance, const std::string 
     return invalidated;
 }
 
+void EditorOverlayCache::InvalidateTexture(const std::string &normalizedKey,
+                                           std::vector<QrMaterial> &outDeferredDestroy)
+{
+    const std::string norm = NormalizeEditorAssetPath(normalizedKey);
+    if (norm.empty())
+    {
+        return;
+    }
+
+    const std::string prefix = norm + "|";
+    for (auto it = m_overlayMaterials.begin(); it != m_overlayMaterials.end();)
+    {
+        if (it->first.rfind(prefix, 0) == 0)
+        {
+            if (it->second != QR_NO_MATERIAL)
+            {
+                outDeferredDestroy.push_back(it->second);
+            }
+            it = m_overlayMaterials.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
 QrMaterial EditorOverlayCache::GetCutoutBackingMaterial(QrInstance instance)
 {
     if (instance == nullptr)

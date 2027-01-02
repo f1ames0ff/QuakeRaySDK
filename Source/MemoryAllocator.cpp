@@ -30,9 +30,6 @@ MemoryAllocator::MemoryAllocator(
     : device(_device)
     , physDevice(std::move(_physDevice))
     , allocator(VK_NULL_HANDLE)
-    , texturesStagingPool(VK_NULL_HANDLE)
-    , texturesFinalPool(VK_NULL_HANDLE)
-    , isAmd(false)
 {
     VmaAllocatorCreateInfo allocatorInfo{};
     allocatorInfo.instance = _instance;
@@ -46,32 +43,12 @@ MemoryAllocator::MemoryAllocator(
         VMA_ALLOCATOR_CREATE_KHR_DEDICATED_ALLOCATION_BIT;
 
     VK_CHECKERROR(vmaCreateAllocator(&allocatorInfo, &allocator));
-
-    VkPhysicalDeviceProperties properties{};
-    vkGetPhysicalDeviceProperties(physDevice->Get(), &properties);
-    isAmd = (properties.vendorID == 0x1002);
-
-    if (!isAmd)
-    {
-        CreateTexturesStagingPool();
-        CreateTexturesFinalPool();
-    }
 }
 
 MemoryAllocator::~MemoryAllocator()
 {
     assert(bufAllocs.size() == 0);
     assert(imgAllocs.size() == 0);
-
-    if (texturesStagingPool != VK_NULL_HANDLE)
-    {
-        vmaDestroyPool(allocator, texturesStagingPool);
-    }
-
-    if (texturesFinalPool != VK_NULL_HANDLE)
-    {
-        vmaDestroyPool(allocator, texturesFinalPool);
-    }
 
     vmaDestroyAllocator(allocator);
 }
@@ -83,15 +60,9 @@ VkBuffer MemoryAllocator::CreateStagingSrcTextureBuffer(const VkBufferCreateInfo
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_USER_DATA_COPY_STRING_BIT;
     allocInfo.pUserData = const_cast<char *>(pDebugName);
-
-    if (isAmd)
-    {
-        allocInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-    }
-    else
-    {
-        allocInfo.pool = texturesStagingPool;
-    }
+    // Use VMA's default TLSF allocator across all vendors instead of a fixed 64 MiB buddy pool,
+    // which cannot fit 4096x4096 mipmapped textures (~85 MiB) and fragments on repeated replacements.
+    allocInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
 
     VkBuffer buffer = VK_NULL_HANDLE;
     VmaAllocation allocation = VK_NULL_HANDLE;
@@ -132,15 +103,8 @@ VkImage MemoryAllocator::CreateDstTextureImage(const VkImageCreateInfo *info, co
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.flags = VMA_ALLOCATION_CREATE_USER_DATA_COPY_STRING_BIT;
     allocInfo.pUserData = const_cast<char *>(pDebugName);
-
-    if (isAmd)
-    {
-        allocInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-    }
-    else
-    {
-        allocInfo.pool = texturesFinalPool;
-    }
+    // Use VMA's default TLSF allocator across all vendors to avoid the 64 MiB buddy-pool ceiling.
+    allocInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
 
     VkImage image = VK_NULL_HANDLE;
     VmaAllocation allocation = VK_NULL_HANDLE;
@@ -222,64 +186,6 @@ void MemoryAllocator::DestroyTextureImage(VkImage image)
 
     vmaDestroyImage(allocator, image, it->second);
     imgAllocs.erase(it);
-}
-
-void MemoryAllocator::CreateTexturesStagingPool()
-{
-    VkBufferCreateInfo prototypeInfo{};
-    prototypeInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    prototypeInfo.size = 64;
-    prototypeInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-
-    VmaAllocationCreateInfo prototypeAllocInfo{};
-    prototypeAllocInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-    prototypeAllocInfo.flags = VMA_ALLOCATION_CREATE_USER_DATA_COPY_STRING_BIT;
-    prototypeAllocInfo.pUserData = const_cast<char *>("VMA Image staing pool prototype");
-
-    uint32_t memoryTypeIndex = 0;
-    VkResult r = vmaFindMemoryTypeIndexForBufferInfo(allocator, &prototypeInfo, &prototypeAllocInfo, &memoryTypeIndex);
-    VK_CHECKERROR(r);
-
-    VmaPoolCreateInfo poolInfo{};
-    poolInfo.frameInUseCount = MAX_FRAMES_IN_FLIGHT;
-    poolInfo.memoryTypeIndex = memoryTypeIndex;
-    poolInfo.blockSize = ALLOCATOR_BLOCK_SIZE_STAGING_TEXTURES;
-    poolInfo.flags = VMA_POOL_CREATE_BUDDY_ALGORITHM_BIT;
-
-    r = vmaCreatePool(allocator, &poolInfo, &texturesStagingPool);
-    VK_CHECKERROR(r);
-}
-
-void MemoryAllocator::CreateTexturesFinalPool()
-{
-    VkImageCreateInfo prototypeInfo{};
-    prototypeInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    prototypeInfo.imageType = VK_IMAGE_TYPE_2D;
-    prototypeInfo.format = VK_FORMAT_R8G8B8A8_SRGB;
-    prototypeInfo.extent = { 1, 1, 1 };
-    prototypeInfo.mipLevels = 1;
-    prototypeInfo.arrayLayers = 1;
-    prototypeInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    prototypeInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-    prototypeInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-
-    VmaAllocationCreateInfo prototypeAllocInfo{};
-    prototypeAllocInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-    prototypeAllocInfo.flags = VMA_ALLOCATION_CREATE_USER_DATA_COPY_STRING_BIT;
-    prototypeAllocInfo.pUserData = const_cast<char *>("VMA Image pool prototype");
-
-    uint32_t memoryTypeIndex = 0;
-    VkResult r = vmaFindMemoryTypeIndexForImageInfo(allocator, &prototypeInfo, &prototypeAllocInfo, &memoryTypeIndex);
-    VK_CHECKERROR(r);
-
-    VmaPoolCreateInfo poolInfo{};
-    poolInfo.frameInUseCount = MAX_FRAMES_IN_FLIGHT;
-    poolInfo.memoryTypeIndex = memoryTypeIndex;
-    poolInfo.blockSize = ALLOCATOR_BLOCK_SIZE_TEXTURES;
-    poolInfo.flags = VMA_POOL_CREATE_BUDDY_ALGORITHM_BIT;
-
-    r = vmaCreatePool(allocator, &poolInfo, &texturesFinalPool);
-    VK_CHECKERROR(r);
 }
 
 VkDevice MemoryAllocator::GetDevice()

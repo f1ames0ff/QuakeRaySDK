@@ -148,9 +148,24 @@ QrResult qrUpdateGeometryTexCoords(QrInstance, const QrUpdateTexCoordsInfo *)
     return QR_SUCCESS;
 }
 
+QrResult qrUpdateGeometryMaterial(QrInstance, const QrGeometryMaterialUpdateInfo *)
+{
+    return QR_SUCCESS;
+}
+
+QrResult qrUpdateGeometryMaterials(QrInstance, uint32_t, const QrGeometryMaterialUpdateInfo *)
+{
+    return QR_SUCCESS;
+}
+
 QrResult qrUpdateMaterialContents(QrInstance, const QrMaterialUpdateInfo *)
 {
     test_host::GetState().calls.push_back(test_host::Call::UpdateMaterial);
+    return QR_SUCCESS;
+}
+
+QrResult qrReplaceMaterialContents(QrInstance, QrMaterial, const QrMaterialCreateInfo *)
+{
     return QR_SUCCESS;
 }
 

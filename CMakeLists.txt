@@ -528,6 +528,32 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_multithreading_upload_tests COMMAND qray_multithreading_upload_tests)
     set_tests_properties(qray_multithreading_upload_tests PROPERTIES TIMEOUT 60)
 
+    add_executable(qray_geom_info_tests
+        Tests/GeomInfoManagerTests.cpp
+        Source/GeomInfoManager.cpp
+        Source/VertexCollectorFilterType.cpp
+        Source/Matrix.cpp
+        Source/QrException.cpp
+        Source/Buffer.cpp
+        Source/AutoBuffer.cpp
+        Source/MemoryAllocator.cpp
+        Source/Vma/vk_mem_alloc_imp.cpp
+        Source/PhysicalDevice.cpp
+        Source/RHI/NvrhiRequirements.cpp
+        Source/GpuContext.cpp
+        Source/Common.cpp)
+    target_compile_features(qray_geom_info_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_geom_info_tests PRIVATE QR_STATIC)
+    if(WIN32)
+        target_compile_definitions(qray_geom_info_tests PRIVATE QR_USE_SURFACE_WIN32 NOMINMAX)
+    else()
+        target_compile_definitions(qray_geom_info_tests PRIVATE QR_USE_SURFACE_XLIB)
+    endif()
+    target_include_directories(qray_geom_info_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})
+    target_link_libraries(qray_geom_info_tests PRIVATE Vulkan::Vulkan nvrhi)
+    add_test(NAME qray_geom_info_tests COMMAND qray_geom_info_tests)
+    set_tests_properties(qray_geom_info_tests PROPERTIES TIMEOUT 30)
+
     add_executable(qray_restir_gi_reservoir_tests Tests/RestirGiReservoirTests.cpp)
     target_compile_features(qray_restir_gi_reservoir_tests PRIVATE cxx_std_20)
     target_include_directories(qray_restir_gi_reservoir_tests PRIVATE Include Source)

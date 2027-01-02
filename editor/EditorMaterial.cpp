@@ -2424,6 +2424,22 @@ void EditorMaterialBakes::Destroy(QrInstance instance)
     m_entries.clear();
 }
 
+void EditorMaterialBakes::MarkUsed(QrMaterial material)
+{
+    if (material == QR_NO_MATERIAL)
+    {
+        return;
+    }
+    for (Entry &entry : m_entries)
+    {
+        if (entry.material == material)
+        {
+            entry.used = true;
+            return;
+        }
+    }
+}
+
 void EditorMaterialBakes::EndPass(QrInstance instance)
 {
     for (size_t i = m_entries.size(); i-- > 0;)
@@ -2436,6 +2452,24 @@ void EditorMaterialBakes::EndPass(QrInstance instance)
         if (m_entries[i].material != QR_NO_MATERIAL && instance != nullptr)
         {
             qrDestroyMaterial(instance, m_entries[i].material);
+        }
+
+        m_entries.erase(m_entries.begin() + ptrdiff_t(i));
+    }
+}
+
+void EditorMaterialBakes::EndPassDeferred(std::vector<QrMaterial> &outDeferredDestroy)
+{
+    for (size_t i = m_entries.size(); i-- > 0;)
+    {
+        if (m_entries[i].used)
+        {
+            continue;
+        }
+
+        if (m_entries[i].material != QR_NO_MATERIAL)
+        {
+            outDeferredDestroy.push_back(m_entries[i].material);
         }
 
         m_entries.erase(m_entries.begin() + ptrdiff_t(i));
@@ -2469,6 +2503,55 @@ bool EditorMaterialBakes::InvalidateTexture(QrInstance instance, int32_t texture
         invalidated = true;
     }
     return invalidated;
+}
+
+bool EditorMaterialBakes::InvalidateTextureDeferred(int32_t textureIndex,
+                                                    std::vector<QrMaterial> &outDeferredDestroy)
+{
+    if (textureIndex < 0)
+    {
+        return false;
+    }
+
+    bool invalidated = false;
+    for (size_t i = m_entries.size(); i-- > 0;)
+    {
+        const Key &k = m_entries[i].key;
+        if (k.albedo != textureIndex && k.gloss != textureIndex && k.normal != textureIndex &&
+            k.heightTex != textureIndex && k.emissive != textureIndex &&
+            k.overlay != textureIndex && k.sssTex != textureIndex)
+        {
+            continue;
+        }
+
+        if (m_entries[i].material != QR_NO_MATERIAL)
+        {
+            outDeferredDestroy.push_back(m_entries[i].material);
+        }
+
+        m_entries.erase(m_entries.begin() + ptrdiff_t(i));
+        invalidated = true;
+    }
+    return invalidated;
+}
+
+bool EditorMaterialBakes::ReferencesTexture(int32_t textureIndex) const
+{
+    if (textureIndex < 0)
+    {
+        return false;
+    }
+    for (const Entry &entry : m_entries)
+    {
+        const Key &k = entry.key;
+        if (k.albedo == textureIndex || k.gloss == textureIndex || k.normal == textureIndex ||
+            k.heightTex == textureIndex || k.emissive == textureIndex ||
+            k.overlay == textureIndex || k.sssTex == textureIndex)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 namespace
@@ -3158,6 +3241,199 @@ bool HasBakeEmissiveSource(const BakeResolvedContext &ctx, bool hasColorEmission
 
 } // namespace
 
+namespace
+{
+
+struct PreparedBakeUpload
+{
+    std::vector<uint8_t> albedoData;
+    std::vector<uint8_t> rmeData;
+    std::vector<uint8_t> normalData;
+    bool bakeNormalSlot = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    EditorMaterialEmission emissionInfo;
+
+    QrMaterialCreateInfo MakeCreateInfo() const
+    {
+        QrMaterialCreateInfo info = {};
+        info.size = { width, height };
+        info.textures.pDataAlbedoAlpha = albedoData.data();
+        info.textures.pDataRoughnessMetallicEmission = rmeData.data();
+        info.textures.pDataNormal = bakeNormalSlot ? normalData.data() : nullptr;
+        info.filter = QR_SAMPLER_FILTER_LINEAR;
+        info.addressModeU = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+        info.addressModeV = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+        return info;
+    }
+};
+
+struct BakeKeyIds
+{
+    uint32_t width = 0;
+    uint32_t height = 0;
+    int32_t albedo = -1;
+    int32_t gloss = -1;
+    int32_t normal = -1;
+    int32_t heightTex = -1;
+    int32_t emissive = -1;
+    int32_t overlay = -1;
+    int32_t sssTex = -1;
+};
+
+BakeKeyIds ExtractBakeKeyIds(const BakeResolvedContext &ctx)
+{
+    return BakeKeyIds{
+        ctx.targetWidth,
+        ctx.targetHeight,
+        ctx.albedo,
+        ctx.gloss,
+        ctx.normal,
+        ctx.heightTex,
+        ctx.emissive,
+        ctx.overlay,
+        ctx.sssEnabled ? ctx.sssTex : -1,
+    };
+}
+
+PreparedBakeUpload RasterizePreparedBake(const EditorMaterialParams &params,
+                                         const BakeResolvedContext &ctx)
+{
+    PreparedBakeUpload out;
+    out.width = ctx.targetWidth;
+    out.height = ctx.targetHeight;
+    BakeEmissionAccum emissAccum{
+        0.0, 0.0, 0.0, 0.0, 0.0, { int(ctx.targetWidth), int(ctx.targetHeight), -1, -1 }
+    };
+    bool hasColorEmission = false;
+    const BakeRasterOutputs bakeOutputs{
+        &out.albedoData, &out.rmeData, &out.normalData, &emissAccum, &hasColorEmission,
+        &out.bakeNormalSlot,
+    };
+    RasterizeMaterialBakePixels(params, ctx, bakeOutputs);
+
+    const size_t pixels = size_t(ctx.targetWidth) * size_t(ctx.targetHeight);
+    const bool emissionValid = IsBakeEmissionValid(
+        params.enabled && params.emissiveEnabled, HasBakeEmissiveSource(ctx, hasColorEmission),
+        emissAccum.meanBase);
+    out.emissionInfo = BuildBakeEmissionSummary(
+        emissionValid, ctx.uniformEmissive, pixels, ctx.targetWidth, ctx.targetHeight, emissAccum);
+    FinalizeEditorGlowUniformity(out.rmeData.data(), ctx.targetWidth, ctx.targetHeight,
+                                 out.emissionInfo);
+    return out;
+}
+
+} // namespace
+
+bool EditorMaterialBakes::RebakeForTexture(
+    QrInstance instance, int32_t textureIndex, const EditorScene &scene,
+    const std::function<int32_t(const std::string &)> &resolveTexture,
+    std::vector<QrMaterial> *deferredDestroy)
+{
+    if (textureIndex < 0)
+    {
+        return false;
+    }
+
+    auto retireEntry = [&](Entry &entry) {
+        if (entry.material != QR_NO_MATERIAL)
+        {
+            if (deferredDestroy != nullptr)
+            {
+                deferredDestroy->push_back(entry.material);
+            }
+            else if (instance != nullptr)
+            {
+                qrDestroyMaterial(instance, entry.material);
+            }
+        }
+    };
+
+    bool touched = false;
+    for (size_t i = m_entries.size(); i-- > 0;)
+    {
+        Entry &entry = m_entries[i];
+        const Key &k = entry.key;
+        if (k.albedo != textureIndex && k.gloss != textureIndex && k.normal != textureIndex &&
+            k.heightTex != textureIndex && k.emissive != textureIndex &&
+            k.overlay != textureIndex && k.sssTex != textureIndex)
+        {
+            continue;
+        }
+
+        touched = true;
+        BakeResolvedContext ctx;
+        if (instance == nullptr ||
+            !ResolveBakeContext(entry.materialName, entry.params, scene, resolveTexture,
+                                entry.forceEnvBase, ctx))
+        {
+            retireEntry(entry);
+            m_entries.erase(m_entries.begin() + ptrdiff_t(i));
+            continue;
+        }
+
+        const PreparedBakeUpload baked = RasterizePreparedBake(entry.params, ctx);
+        const QrMaterialCreateInfo info = baked.MakeCreateInfo();
+        if (qrReplaceMaterialContents(instance, entry.material, &info) != QR_SUCCESS)
+        {
+            retireEntry(entry);
+            m_entries.erase(m_entries.begin() + ptrdiff_t(i));
+            continue;
+        }
+
+        const BakeKeyIds ids = ExtractBakeKeyIds(ctx);
+        Key nextKey;
+        nextKey.width = ids.width;
+        nextKey.height = ids.height;
+        nextKey.albedo = ids.albedo;
+        nextKey.gloss = ids.gloss;
+        nextKey.normal = ids.normal;
+        nextKey.heightTex = ids.heightTex;
+        nextKey.emissive = ids.emissive;
+        nextKey.overlay = ids.overlay;
+        nextKey.sssTex = ids.sssTex;
+        nextKey.emissiveStageIndex = ctx.emissiveStageIndex;
+        nextKey.disabledStagesMask = entry.params.disabledStagesMask;
+        nextKey.bumpScale = entry.params.bumpScale;
+        nextKey.transparency = ctx.transparency;
+        if (entry.params.alphaMatteMode != EditorAlphaMatteMode::None)
+        {
+            nextKey.alphaMatteMode = entry.params.alphaMatteMode;
+            nextKey.alphaMatteThreshold = entry.params.alphaMatteThreshold;
+            nextKey.alphaMatteSoftness = entry.params.alphaMatteSoftness;
+        }
+        nextKey.baseFactor = entry.params.baseFactor;
+        nextKey.lumaBlend = entry.params.lumaBlend;
+        nextKey.metalnessFromNormalAlpha =
+            entry.params.glossEnabled && entry.params.metalnessFromNormalAlpha;
+        nextKey.enabled = entry.params.enabled;
+        nextKey.emissiveEnabled = entry.params.emissiveEnabled;
+        nextKey.uniformEmissive = ctx.uniformEmissive;
+        nextKey.hasEmissiveTint =
+            entry.params.hasEmissiveTint && entry.params.enabled && entry.params.emissiveEnabled;
+        if (nextKey.hasEmissiveTint)
+        {
+            std::copy_n(entry.params.emissiveTint, 3, nextKey.emissiveTint);
+        }
+        nextKey.sssEnabled = ctx.sssEnabled;
+        nextKey.emissiveMask = ctx.emissiveMask;
+        nextKey.glossMask = ctx.glossMask;
+        nextKey.sssMask = ctx.sssMask;
+        nextKey.hasRoughnessOverride = ctx.hasRoughnessOverride;
+        nextKey.useEmbeddedPbrMasks = ctx.pbrMaskTex != nullptr;
+        nextKey.hasParallaxHeight = ctx.heightImage.Valid();
+        nextKey.mirror = ctx.mirror;
+        nextKey.neutralMirrorAlbedo = ctx.neutralMirrorAlbedo;
+        nextKey.roughness = ctx.roughness;
+        nextKey.metallic = ctx.metallic;
+        nextKey.emission = ResolveBakeKeyEmission(ctx);
+
+        entry.key = std::move(nextKey);
+        entry.emission = baked.emissionInfo;
+    }
+    return touched;
+}
+
 QrMaterial EditorMaterialBakes::Get(QrInstance instance, const std::string &name,
                                     const EditorMaterialParams &params, const EditorScene &scene,
                                     const std::vector<QrMaterial> &pool,
@@ -3165,24 +3441,35 @@ QrMaterial EditorMaterialBakes::Get(QrInstance instance, const std::string &name
                                     bool forceEnvBase)
 {
     (void)pool;
+    return GetOrReplace(instance, name, params, scene, resolveTexture, QR_NO_MATERIAL,
+                        forceEnvBase);
+}
+
+QrMaterial EditorMaterialBakes::GetOrReplace(
+    QrInstance instance, const std::string &name, const EditorMaterialParams &params,
+    const EditorScene &scene,
+    const std::function<int32_t(const std::string &)> &resolveTexture, QrMaterial reusableHandle,
+    bool forceEnvBase)
+{
     BakeResolvedContext ctx;
     if (!ResolveBakeContext(name, params, scene, resolveTexture, forceEnvBase, ctx))
     {
         return QR_NO_MATERIAL;
     }
 
+    const BakeKeyIds ids = ExtractBakeKeyIds(ctx);
     Key key;
-    key.albedo = ctx.albedo;
-    key.gloss = ctx.gloss;
-    key.normal = ctx.normal;
-    key.heightTex = ctx.heightTex;
-    key.emissive = ctx.emissive;
-    key.overlay = ctx.overlay;
+    key.width = ids.width;
+    key.height = ids.height;
+    key.albedo = ids.albedo;
+    key.gloss = ids.gloss;
+    key.normal = ids.normal;
+    key.heightTex = ids.heightTex;
+    key.emissive = ids.emissive;
+    key.overlay = ids.overlay;
+    key.sssTex = ids.sssTex;
     key.emissiveStageIndex = ctx.emissiveStageIndex;
     key.disabledStagesMask = params.disabledStagesMask;
-    key.sssTex = ctx.sssEnabled ? ctx.sssTex : -1;
-    key.width = ctx.targetWidth;
-    key.height = ctx.targetHeight;
     key.bumpScale = params.bumpScale;
     key.transparency = ctx.transparency;
     if (params.alphaMatteMode != EditorAlphaMatteMode::None)
@@ -3191,6 +3478,7 @@ QrMaterial EditorMaterialBakes::Get(QrInstance instance, const std::string &name
         key.alphaMatteThreshold = params.alphaMatteThreshold;
         key.alphaMatteSoftness = params.alphaMatteSoftness;
     }
+    key.baseFactor = params.baseFactor;
     key.lumaBlend = params.lumaBlend;
     key.metalnessFromNormalAlpha = params.glossEnabled && params.metalnessFromNormalAlpha;
     key.enabled = params.enabled;
@@ -3223,44 +3511,61 @@ QrMaterial EditorMaterialBakes::Get(QrInstance instance, const std::string &name
         }
     }
 
-    std::vector<uint8_t> albedoData;
-    std::vector<uint8_t> rmeData;
-    std::vector<uint8_t> normalData;
-    BakeEmissionAccum emissAccum{
-        0.0, 0.0, 0.0, 0.0, 0.0, { int(ctx.targetWidth), int(ctx.targetHeight), -1, -1 }
-    };
-    bool hasColorEmission = false;
-    bool bakeNormalSlot = false;
-    const BakeRasterOutputs bakeOutputs{
-        &albedoData, &rmeData, &normalData, &emissAccum, &hasColorEmission, &bakeNormalSlot,
-    };
-    RasterizeMaterialBakePixels(params, ctx, bakeOutputs);
-
-    QrMaterialCreateInfo info = {};
-    info.size = { ctx.targetWidth, ctx.targetHeight };
-    info.textures.pDataAlbedoAlpha = albedoData.data();
-    info.textures.pDataRoughnessMetallicEmission = rmeData.data();
-    info.textures.pDataNormal = bakeNormalSlot ? normalData.data() : nullptr;
-    info.filter = QR_SAMPLER_FILTER_LINEAR;
-    info.addressModeU = QR_SAMPLER_ADDRESS_MODE_REPEAT;
-    info.addressModeV = QR_SAMPLER_ADDRESS_MODE_REPEAT;
-
-    QrMaterial material = QR_NO_MATERIAL;
-    if (instance == nullptr || qrCreateMaterial(instance, &info, &material) != QR_SUCCESS)
+    if (instance == nullptr)
     {
         return QR_NO_MATERIAL;
     }
 
-    const size_t pixels = size_t(ctx.targetWidth) * size_t(ctx.targetHeight);
-    const bool emissionValid = IsBakeEmissionValid(
-        key.enabled && params.emissiveEnabled, HasBakeEmissiveSource(ctx, hasColorEmission),
-        emissAccum.meanBase);
-    EditorMaterialEmission emissionInfo = BuildBakeEmissionSummary(
-        emissionValid, ctx.uniformEmissive, pixels, ctx.targetWidth, ctx.targetHeight, emissAccum);
-    FinalizeEditorGlowUniformity(rmeData.data(), ctx.targetWidth, ctx.targetHeight, emissionInfo);
+    const PreparedBakeUpload baked = RasterizePreparedBake(params, ctx);
+    const QrMaterialCreateInfo info = baked.MakeCreateInfo();
 
-    m_entries.push_back(Entry{ key, material, emissionInfo, true });
+    if (reusableHandle != QR_NO_MATERIAL)
+    {
+        for (Entry &entry : m_entries)
+        {
+            if (entry.material == reusableHandle)
+            {
+                if (qrReplaceMaterialContents(instance, reusableHandle, &info) == QR_SUCCESS)
+                {
+                    entry.key = std::move(key);
+                    entry.emission = baked.emissionInfo;
+                    entry.materialName = name;
+                    entry.params = params;
+                    entry.forceEnvBase = forceEnvBase;
+                    entry.used = true;
+                    return reusableHandle;
+                }
+                break;
+            }
+        }
+    }
+
+    QrMaterial material = QR_NO_MATERIAL;
+    if (qrCreateMaterial(instance, &info, &material) != QR_SUCCESS)
+    {
+        return QR_NO_MATERIAL;
+    }
+
+    m_entries.push_back(Entry{
+        std::move(key), material, baked.emissionInfo, name, params, forceEnvBase, true,
+    });
     return material;
+}
+
+bool EditorMaterialBakes::Contains(QrMaterial material) const
+{
+    if (material == QR_NO_MATERIAL)
+    {
+        return false;
+    }
+    for (const Entry &entry : m_entries)
+    {
+        if (entry.material == material)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 EditorMaterialEmission EditorMaterialBakes::EmissionOf(QrMaterial material) const

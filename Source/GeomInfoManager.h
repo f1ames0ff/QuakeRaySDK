@@ -26,6 +26,7 @@
 #include "Common.h"
 #include "Containers.h"
 #include "FlatUidTable.h"
+#include "Generated/ShaderCommonC.h"
 #include "Material.h"
 #include "MemoryAllocator.h"
 #include "VertexCollectorFilterType.h"
@@ -36,7 +37,21 @@ namespace qray
 struct HostMemoryTestTag
 {};
 
-struct ShGeometryInstance;
+struct StaticGeomMaterialPatch
+{
+    uint32_t materialIndices[3][3] = {};
+    float    materialColors[3][4] = {};
+    uint32_t materialFlags = 0u;
+    float    defaultRoughness = 0.0f;
+    float    defaultMetallicity = 0.0f;
+    float    defaultEmission = 0.0f;
+    uint32_t subsurfacePacked = 0u;
+    bool     updateMaterials = false;
+    bool     updateColors = false;
+    bool     updatePbrScalars = false;
+    bool     updateFlags = false;
+    bool     updateSubsurfaceOrWater = false;
+};
 
 struct DynamicGeometryReservation
 {
@@ -112,6 +127,8 @@ public:
 
     void WriteStaticGeomInfoMaterials(uint32_t simpleIndex, uint32_t layer, const MaterialTextures &src);
     void WriteStaticGeomInfoTransform(uint32_t simpleIndex, uint64_t geomUniqueID, const QrTransform &src);
+    void UpdateStaticGeomMaterial(uint32_t simpleIndex, const StaticGeomMaterialPatch &patch);
+    void FlushStaticStagingForFrame(uint32_t frameIndex);
 
 
     bool CopyFromStaging(VkCommandBuffer cmd, uint32_t frameIndex, bool insertBarrier = true);
@@ -149,6 +166,7 @@ private:
         uint32_t vertexCount;
         uint32_t indexCount;
         uint32_t prevGlobalGeomIndex;
+        uint32_t simpleIndex = UINT32_MAX;
     };
 
     struct MatchPrevCopyInfo
@@ -172,6 +190,8 @@ private:
     uint32_t ConvertSimpleIndexToGlobal(uint32_t simpleIndex) const;
 
     void MarkGeomInfoIndexToCopy(uint32_t frameIndex, uint32_t localGeomIndex, uint32_t flagsOffset);
+    void MarkStaticShadowDirtyLocked(uint32_t simpleIndex);
+    void FlushStaticStagingForFrameLocked(uint32_t frameIndex);
 
     void FillWithPrevFrameData(
         VertexCollectorFilterTypeFlags flags, uint64_t geomUniqueID,
@@ -181,7 +201,7 @@ private:
     void MarkMovableHasPrevInfo(ShGeometryInstance &dst);
     void WriteInfoForNextUsage(
         VertexCollectorFilterTypeFlags flags, uint64_t geomUniqueID,
-        uint32_t currentGlobalGeomIndex, const ShGeometryInstance &src, int32_t frameIndex = 0);
+        uint32_t currentGlobalGeomIndex, uint32_t simpleIndex, const ShGeometryInstance &src);
 
 private:
     VkDevice device;
@@ -200,6 +220,9 @@ private:
 
     std::vector<uint32_t> copyRegionLowerBounds[MAX_FRAMES_IN_FLIGHT];
     std::vector<uint32_t> copyRegionUpperBounds[MAX_FRAMES_IN_FLIGHT];
+    std::vector<ShGeometryInstance> staticGeomShadow;
+    std::vector<uint32_t> staticDirtyIndices[MAX_FRAMES_IN_FLIGHT];
+    std::vector<uint8_t> staticDirtyMarked[MAX_FRAMES_IN_FLIGHT];
 
     std::vector<VertexCollectorFilterTypeFlags> geomType;
 

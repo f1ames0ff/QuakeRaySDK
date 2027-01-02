@@ -347,6 +347,8 @@ public:
                           float outMin[3], float outMax[3]);
     EditorOverlayScratch &Scratch() { return m_scratch; }
     std::vector<EditorOverlayParallelSlot> &ParallelSlots() { return m_parallelSlots; }
+    void InvalidateTexture(const std::string &normalizedKey,
+                           std::vector<QrMaterial> &outDeferredDestroy);
 
     QrMaterial GetCutoutBackingMaterial(QrInstance instance);
     QrMaterial GetOverlayStageMaterial(QrInstance instance, const EditorAssetSource &assets,

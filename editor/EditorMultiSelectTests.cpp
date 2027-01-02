@@ -117,6 +117,11 @@ uint32_t g_mediumVolumeUploadCalls = 0u;
 std::vector<QrSphericalLightUploadInfo> g_uploadedSphericalLights;
 std::vector<QrSpotLightUploadInfo> g_uploadedSpotLights;
 std::vector<QrDistortionPrimitive> g_uploadedDistortions;
+uint32_t g_testBeginStaticCount = 0u;
+uint32_t g_testMaterialReplaceCount = 0u;
+uint32_t g_testGeomMaterialUpdateCount = 0u;
+uint32_t g_testTexCoordUpdateCount = 0u;
+bool g_failNextGeomMaterialUpdate = false;
 
 void ResetRuntimeUploadLog(bool enableRecording)
 {
@@ -130,6 +135,11 @@ void ResetRuntimeUploadLog(bool enableRecording)
     g_uploadedSphericalLights.clear();
     g_uploadedSpotLights.clear();
     g_uploadedDistortions.clear();
+    g_testBeginStaticCount = 0u;
+    g_testMaterialReplaceCount = 0u;
+    g_testGeomMaterialUpdateCount = 0u;
+    g_testTexCoordUpdateCount = 0u;
+    g_failNextGeomMaterialUpdate = false;
 }
 
 } // namespace
@@ -184,12 +194,64 @@ QrResult QRCONV qrDestroyMaterial(QrInstance qrInstance, QrMaterial material)
 QrResult QRCONV qrBeginStaticGeometries(QrInstance qrInstance)
 {
     (void)qrInstance;
+    g_testBeginStaticCount++;
     return QR_SUCCESS;
 }
 
 QrResult QRCONV qrSubmitStaticGeometries(QrInstance qrInstance)
 {
     (void)qrInstance;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrReplaceMaterialContents(QrInstance qrInstance, QrMaterial targetMaterial,
+                                          const QrMaterialCreateInfo *pCreateInfo)
+{
+    (void)qrInstance;
+    (void)targetMaterial;
+    g_testMaterialReplaceCount++;
+    if (pCreateInfo != nullptr)
+    {
+        g_lastBakedWidth = pCreateInfo->size.width;
+        g_lastBakedHeight = pCreateInfo->size.height;
+    }
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUpdateGeometryMaterial(QrInstance qrInstance,
+                                         const QrGeometryMaterialUpdateInfo *pUpdateInfo)
+{
+    (void)qrInstance;
+    (void)pUpdateInfo;
+    if (g_failNextGeomMaterialUpdate)
+    {
+        g_failNextGeomMaterialUpdate = false;
+        return QR_CANT_UPDATE_MATERIAL;
+    }
+    g_testGeomMaterialUpdateCount++;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUpdateGeometryMaterials(QrInstance qrInstance, uint32_t count,
+                                          const QrGeometryMaterialUpdateInfo *pUpdateInfos)
+{
+    (void)qrInstance;
+    (void)pUpdateInfos;
+    if (g_failNextGeomMaterialUpdate)
+    {
+        g_failNextGeomMaterialUpdate = false;
+        return QR_CANT_UPDATE_MATERIAL;
+    }
+    g_testGeomMaterialUpdateCount += count;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUpdateGeometryTexCoords(QrInstance qrInstance,
+                                          const QrUpdateTexCoordsInfo *pUpdateInfo)
+{
+    (void)qrInstance;
+    (void)pUpdateInfo;
+    g_testTexCoordUpdateCount++;
     return QR_SUCCESS;
 }
 
@@ -21241,6 +21303,214 @@ bool TestParallelOverlayUploadOrderDeterminism()
                  "Parallel UploadEditorOverlaySurfaces (>=8) must preserve back-to-front draw order deterministically");
 }
 
+EditorTexture MakeSolidTestTexture(const std::string &name, uint32_t w, uint32_t h,
+                                   uint8_t r, uint8_t g, uint8_t b)
+{
+    EditorTexture tex;
+    tex.name = name;
+    tex.width = w;
+    tex.height = h;
+    tex.rgba.resize(size_t(w) * size_t(h) * 4u);
+    for (size_t i = 0; i < size_t(w) * size_t(h); i++)
+    {
+        tex.rgba[i * 4u + 0u] = r;
+        tex.rgba[i * 4u + 1u] = g;
+        tex.rgba[i * 4u + 2u] = b;
+        tex.rgba[i * 4u + 3u] = 255u;
+    }
+    return tex;
+}
+
+EditorSurface MakeQuadTestSurface(int32_t texIdx, const std::string &texName,
+                                  EditorSurfaceKind kind)
+{
+    EditorSurface s;
+    s.texture = texIdx;
+    s.textureName = texName;
+    s.kind = kind;
+    s.hasAuthoredNormals = true;
+    s.vertices.resize(4);
+    for (int i = 0; i < 4; i++)
+    {
+        s.vertices[i].position[0] = (i == 1 || i == 2) ? 64.0f : 0.0f;
+        s.vertices[i].position[1] = (i >= 2) ? 64.0f : 0.0f;
+        s.vertices[i].normal[2] = 1.0f;
+        s.vertices[i].texCoord[0] = (i == 1 || i == 2) ? 1.0f : 0.0f;
+        s.vertices[i].texCoord[1] = (i >= 2) ? 1.0f : 0.0f;
+        s.vertices[i].packedColor = 0xFFFFFFFFu;
+    }
+    s.indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+    return s;
+}
+
+bool VerifyTier0ScalarAndBakeUpdates(EditorSceneRuntime &rt, const EditorAssetSource &assets,
+                                     QrInstance fakeInstance, QrMaterial fallbackMat,
+                                     int32_t wallMatIdx, int32_t waterMatIdx)
+{
+    EditorIncrementalUpdateResult res;
+
+    // 1. Pure scalars: live drag allowed, 0 static re-uploads.
+    ResetRuntimeUploadLog(true);
+    rt.materials.At(size_t(wallMatIdx)).roughnessOverride = 0.25f;
+    rt.materials.At(size_t(wallMatIdx)).metalnessFactor = 0.6f;
+    rt.materials.At(size_t(wallMatIdx)).parallaxScale = 0.08f;
+    EditorMaterialUpdatePlan plan = rt.ClassifyMaterialChanges(false);
+    if (!Check(plan.tier == EditorMaterialUpdateTier::GpuOnlyFast && !plan.needsCpuBake,
+               "pure scalar tweak must be GpuOnlyFast without CPU bake") ||
+        !Check(rt.ApplyIncrementalMaterialUpdates(fakeInstance, assets, fallbackMat,
+                                                  g_destroyedTestMaterials, res) &&
+                   !res.didFullStaticUpload && g_testBeginStaticCount == 0u &&
+                   g_testGeomMaterialUpdateCount == 1u,
+               "pure scalar tweak must use qrUpdateGeometryMaterials with 0 static uploads"))
+    {
+        return false;
+    }
+
+    // 2. Add normal map + AI upscale x2: handle preserved via qrReplaceMaterialContents.
+    ResetRuntimeUploadLog(true);
+    rt.materials.At(size_t(wallMatIdx)).normalTexture = "textures/wall_n";
+    plan = rt.ClassifyMaterialChanges(false);
+    if (!Check(plan.tier == EditorMaterialUpdateTier::GpuOnlyFast && plan.needsCpuBake,
+               "adding normal map must request CPU bake on GpuOnlyFast") ||
+        !Check(rt.ApplyIncrementalMaterialUpdates(fakeInstance, assets, fallbackMat,
+                                                  g_destroyedTestMaterials, res) &&
+                   !res.didFullStaticUpload && g_testBeginStaticCount == 0u &&
+                   g_testGeomMaterialUpdateCount == 1u,
+               "adding normal map must not trigger static re-upload"))
+    {
+        return false;
+    }
+    ResetRuntimeUploadLog(true);
+    rt.scene.textures[0] = MakeSolidTestTexture("textures/wall", 16u, 16u, 200u, 190u, 180u);
+    rt.MarkTextureContentReplaced(0);
+    plan = rt.ClassifyMaterialChanges(false);
+    if (!Check(plan.tier == EditorMaterialUpdateTier::GpuOnlyFast && plan.needsCpuBake,
+               "dirty upscaled texture referenced by bake must mark needsCpuBake") ||
+        !Check(rt.ApplyIncrementalMaterialUpdates(fakeInstance, assets, fallbackMat,
+                                                  g_destroyedTestMaterials, res) &&
+                   !res.didFullStaticUpload && g_testBeginStaticCount == 0u &&
+                   g_testMaterialReplaceCount >= 1u && g_lastBakedWidth == 16u &&
+                   g_lastBakedHeight == 16u,
+               "upscaled texture must rebake in-place via qrReplaceMaterialContents"))
+    {
+        return false;
+    }
+
+    // 3. UV transform on non-liquid uses qrUpdateGeometryTexCoords; on liquid -> Tier 2.
+    ResetRuntimeUploadLog(true);
+    rt.materials.At(size_t(wallMatIdx)).textureScaleU = 2.0f;
+    plan = rt.ClassifyMaterialChanges(false);
+    if (!Check(plan.tier == EditorMaterialUpdateTier::GpuOnlyFast && plan.needsTexCoordUpdate,
+               "non-liquid UV change must be Tier 0 texcoord update") ||
+        !Check(rt.ApplyIncrementalMaterialUpdates(fakeInstance, assets, fallbackMat,
+                                                  g_destroyedTestMaterials, res) &&
+                   !res.didFullStaticUpload && g_testBeginStaticCount == 0u &&
+                   g_testTexCoordUpdateCount == 1u,
+               "non-liquid UV change must call qrUpdateGeometryTexCoords"))
+    {
+        return false;
+    }
+    rt.materials.At(size_t(waterMatIdx)).textureOffsetU = 0.25f;
+    const bool liquidEscalates =
+        Check(rt.ClassifyMaterialChanges(false).tier == EditorMaterialUpdateTier::FullStaticUpload,
+              "subdivided liquid UV change must escalate to FullStaticUpload");
+    rt.materials.At(size_t(waterMatIdx)).textureOffsetU = 0.0f;
+    return liquidEscalates;
+}
+
+bool VerifyTier1SecondaryUpdates(EditorSceneRuntime &rt, const EditorAssetSource &assets,
+                                 QrInstance fakeInstance, QrMaterial fallbackMat,
+                                 int32_t wallMatIdx)
+{
+    ResetRuntimeUploadLog(true);
+    rt.materials.At(size_t(wallMatIdx)).luma = true;
+    rt.materials.At(size_t(wallMatIdx)).lightBrightness = 4.0f;
+    rt.materials.At(size_t(wallMatIdx)).particleMedium = EditorParticleMediumType::Water;
+    const EditorMaterialUpdatePlan plan = rt.ClassifyMaterialChanges(false);
+    EditorIncrementalUpdateResult res;
+    return Check(plan.tier == EditorMaterialUpdateTier::GpuWithSecondary && plan.needsDtalRebuild &&
+                     plan.needsMediumVolumes,
+                 "DTAL + particleMedium edits must classify as Tier 1") &&
+           Check(rt.ApplyIncrementalMaterialUpdates(fakeInstance, assets, fallbackMat,
+                                                    g_destroyedTestMaterials, res) &&
+                     !res.didFullStaticUpload && res.didDtalRebuild &&
+                     g_testBeginStaticCount == 0u && g_mediumVolumeUploadCalls >= 1u,
+                 "Tier 1 edits must rebuild DTAL and mediums with 0 static re-uploads");
+}
+
+bool VerifyTier2AndFallbackUpdates(EditorSceneRuntime &rt, const EditorAssetSource &assets,
+                                   QrInstance fakeInstance, QrMaterial fallbackMat,
+                                   int32_t wallMatIdx, int32_t waterMatIdx)
+{
+    rt.materials.At(size_t(wallMatIdx)).type = EditorMaterialType::Glass;
+    if (!Check(rt.ClassifyMaterialChanges(false).tier == EditorMaterialUpdateTier::FullStaticUpload,
+               "changing material to Glass must escalate to FullStaticUpload"))
+    {
+        return false;
+    }
+    rt.materials.At(size_t(wallMatIdx)).type = EditorMaterialType::None;
+    rt.materials.At(size_t(wallMatIdx)).enabled = false;
+    if (!Check(rt.ClassifyMaterialChanges(false).tier == EditorMaterialUpdateTier::FullStaticUpload,
+               "disabling material must escalate to FullStaticUpload"))
+    {
+        return false;
+    }
+    rt.materials.At(size_t(wallMatIdx)).enabled = true;
+    rt.materials.At(size_t(wallMatIdx)).forceRasterize = true;
+    if (!Check(rt.ClassifyMaterialChanges(false).tier == EditorMaterialUpdateTier::FullStaticUpload,
+               "forceRasterize change must escalate to FullStaticUpload"))
+    {
+        return false;
+    }
+    rt.materials.At(size_t(wallMatIdx)).forceRasterize = false;
+    rt.materials.At(size_t(waterMatIdx)).exactNormals = true;
+    if (!Check(rt.ClassifyMaterialChanges(false).tier == EditorMaterialUpdateTier::FullStaticUpload,
+               "water exactNormals change must escalate to FullStaticUpload"))
+    {
+        return false;
+    }
+    rt.materials.At(size_t(waterMatIdx)).exactNormals = false;
+
+    ResetRuntimeUploadLog(true);
+    g_failNextGeomMaterialUpdate = true;
+    rt.materials.At(size_t(wallMatIdx)).roughnessOverride = 0.55f;
+    EditorIncrementalUpdateResult res;
+    return Check(rt.ApplyIncrementalMaterialUpdates(fakeInstance, assets, fallbackMat,
+                                                     g_destroyedTestMaterials, res) &&
+                     res.didFullStaticUpload && g_testBeginStaticCount == 1u,
+                 "qrUpdateGeometryMaterials failure must fall back to full static upload");
+}
+
+bool TestIncrementalMaterialUpdateTiersAndFallback()
+{
+    ResetRuntimeUploadLog(true);
+    EditorSceneRuntime rt;
+    EditorAssetSource assets;
+    const auto fakeInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    const QrMaterial fallbackMat = 9999u;
+
+    rt.scene.textures.push_back(MakeSolidTestTexture("textures/wall", 8u, 8u, 180u, 180u, 180u));
+    rt.scene.textures.push_back(MakeSolidTestTexture("textures/wall_n", 8u, 8u, 128u, 128u, 255u));
+    rt.scene.textures.push_back(MakeSolidTestTexture("textures/water", 8u, 8u, 40u, 80u, 160u));
+    rt.scene.surfaces.push_back(MakeQuadTestSurface(0, "textures/wall", EditorSurfaceKind::Opaque));
+    rt.scene.surfaces.push_back(MakeQuadTestSurface(2, "textures/water", EditorSurfaceKind::Water));
+    rt.materials.Rebuild(rt.scene);
+    rt.CreateTextureMaterials(fakeInstance, assets);
+    if (!Check(rt.UploadStaticGeometry(fakeInstance, assets, fallbackMat),
+               "initial static upload must succeed"))
+    {
+        return false;
+    }
+    const int32_t wallMatIdx = rt.materials.IndexOf("textures/wall");
+    const int32_t waterMatIdx = rt.materials.IndexOf("textures/water");
+    return Check(wallMatIdx >= 0 && waterMatIdx >= 0, "wall and water material indices") &&
+           VerifyTier0ScalarAndBakeUpdates(rt, assets, fakeInstance, fallbackMat,
+                                           wallMatIdx, waterMatIdx) &&
+           VerifyTier1SecondaryUpdates(rt, assets, fakeInstance, fallbackMat, wallMatIdx) &&
+           VerifyTier2AndFallbackUpdates(rt, assets, fakeInstance, fallbackMat,
+                                         wallMatIdx, waterMatIdx);
+}
+
 constexpr TestFn kTests[] = {
     TestMarqueeVisibilityAndSelection,
     TestMixedAggregationAndBatchOverwrite,
@@ -21382,6 +21652,7 @@ constexpr TestFn kTests[] = {
     TestEditorCameraSpeedWheelAdjust,
     TestEditorParallelForAndWorkerCount,
     TestParallelOverlayUploadOrderDeterminism,
+    TestIncrementalMaterialUpdateTiersAndFallback,
 };
 
 } // namespace

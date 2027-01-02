@@ -222,6 +222,7 @@ private:
     bool LoadScene();
     bool UploadScene();
     bool UploadStaticGeometry();
+    bool ApplyMaterialUpdatesWithLightSelectionPreservation(bool forceFullStaticUpload = false);
     bool UploadWorldClusters();
     QrMaterial SurfaceMaterial(const EditorSurface &surface) const;
     // The image a material's texture_base names, or -1 when the value is empty or names a
