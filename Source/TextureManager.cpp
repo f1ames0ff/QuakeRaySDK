@@ -483,6 +483,41 @@ void TextureManager::MarkAllDescDirty()
     }
 }
 
+namespace
+{
+
+void ApplyDescriptorSlotUpdate(uint32_t frameIndex,
+                               const rhi::RhiTextureTable::SlotDesc &slotDesc,
+                               VkImageView view,
+                               SamplerManager::Handle samplerHandle,
+                               TextureDescriptors *textureDesc,
+                               rhi::RhiTextureTable *rhiTextureTable)
+{
+    if (slotDesc.image != VK_NULL_HANDLE)
+    {
+        if (textureDesc != nullptr)
+        {
+            textureDesc->UpdateTextureDesc(frameIndex, slotDesc.slot, view, samplerHandle);
+        }
+        if (rhiTextureTable != nullptr)
+        {
+            rhiTextureTable->SetSlot(slotDesc);
+        }
+        return;
+    }
+
+    if (textureDesc != nullptr)
+    {
+        textureDesc->ResetTextureDesc(frameIndex, slotDesc.slot);
+    }
+    if (rhiTextureTable != nullptr)
+    {
+        rhiTextureTable->ResetSlot(slotDesc.slot);
+    }
+}
+
+} // namespace
+
 void TextureManager::SubmitDescriptors(uint32_t frameIndex,
                                        const QrDrawFrameTexturesParams *pTexturesParams,
                                        bool forceUpdateAllDescriptors)
@@ -526,39 +561,18 @@ void TextureManager::SubmitDescriptors(uint32_t frameIndex,
 
         texture.samplerHandle.SetIfHasDynamicSamplerFilter(newDynamicSamplerFilter);
 
-        if (texture.image != VK_NULL_HANDLE)
-        {
-            if (textureDesc != nullptr)
-            {
-                textureDesc->UpdateTextureDesc(frameIndex, i, texture.view, texture.samplerHandle);
-            }
-
-            if (rhiTextureTable != nullptr)
-            {
-                rhiTextureTable->SetSlot({
-                    .slot = i,
-                    .image = texture.image,
-                    .format = texture.format,
-                    .width = texture.baseSize.width,
-                    .height = texture.baseSize.height,
-                    .mipLevels = texture.mipLevels,
-                    .samplerIndex = texture.samplerHandle.GetIndex(),
-                    .swizzling = texture.swizzling,
-                });
-            }
-        }
-        else
-        {
-            if (textureDesc != nullptr)
-            {
-                textureDesc->ResetTextureDesc(frameIndex, i);
-            }
-
-            if (rhiTextureTable != nullptr)
-            {
-                rhiTextureTable->ResetSlot(i);
-            }
-        }
+        const rhi::RhiTextureTable::SlotDesc slotDesc{
+            .slot = i,
+            .image = texture.image,
+            .format = texture.format,
+            .width = texture.baseSize.width,
+            .height = texture.baseSize.height,
+            .mipLevels = texture.mipLevels,
+            .samplerIndex = texture.samplerHandle.GetIndex(),
+            .swizzling = texture.swizzling,
+        };
+        ApplyDescriptorSlotUpdate(frameIndex, slotDesc, texture.view, texture.samplerHandle,
+                                  textureDesc.get(), rhiTextureTable);
 
         texturesToUpdateDescMarked[frameIndex][i] = 0;
     }

@@ -3109,6 +3109,64 @@ void EditorSceneRuntime::BuildSurfaceGeometryProps(
     ApplySurfaceUploadParamsAndTint(tintArgs, ioUpload);
 }
 
+struct EditorSceneRuntime::SurfaceUploadStateRecord
+{
+    EditorMaterialParams rawParams;
+    EditorMaterialParams effectiveParams;
+    QrMaterial material = QR_NO_MATERIAL;
+    EditorSurfaceEmissionUploadMode emissionMode;
+    bool isSkySurface = false;
+    bool hasCutoutBacking = false;
+    bool wasSplit = false;
+    std::vector<uint64_t> uploadedUids;
+};
+
+void EditorSceneRuntime::RecordSkippedSurfaceState(size_t surfaceIndex, int32_t slot,
+                                                   const SurfaceUploadStateRecord &rec)
+{
+    if (slot >= 0 || surfaceIndex >= m_uploadedSurfaces.size())
+    {
+        return;
+    }
+    UploadedSurfaceState &state = m_uploadedSurfaces[surfaceIndex];
+    state.uploaded = false;
+    state.rawParams = rec.rawParams;
+    state.effectiveParams = rec.effectiveParams;
+    state.boundMaterial = rec.material;
+    state.emitRayOnly = rec.emissionMode.emitRayOnly;
+    state.suppressBaseEmission = rec.emissionMode.suppressBaseSurfaceEmission;
+    state.hasActiveBake = materialBakes.Contains(rec.material);
+}
+
+void EditorSceneRuntime::RecordUploadedSurfaceState(size_t surfaceIndex, int32_t slot,
+                                                    const EditorSurface &surface,
+                                                    SurfaceUploadStateRecord rec)
+{
+    if (slot >= 0 || surfaceIndex >= m_uploadedSurfaces.size())
+    {
+        return;
+    }
+    QrGeometryUploadInfo probe = {};
+    ApplyEditorMaterial(rec.effectiveParams, PassThroughTypeForSurface(surface.kind), probe);
+    UploadedSurfaceState &state = m_uploadedSurfaces[surfaceIndex];
+    state.uploaded = true;
+    state.hasCutoutBacking = rec.hasCutoutBacking;
+    state.isChunkSplit = rec.wasSplit;
+    state.isLiquidWaveSubdivided =
+        !rec.isSkySurface &&
+        (probe.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_ONLY_REFLECT ||
+         probe.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT ||
+         probe.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_ACID_REFLECT_REFRACT);
+    state.passThrough = probe.passThroughType;
+    state.boundMaterial = rec.material;
+    state.rawParams = std::move(rec.rawParams);
+    state.effectiveParams = std::move(rec.effectiveParams);
+    state.emitRayOnly = rec.emissionMode.emitRayOnly;
+    state.suppressBaseEmission = rec.emissionMode.suppressBaseSurfaceEmission;
+    state.hasActiveBake = materialBakes.Contains(rec.material);
+    state.uploadedUniqueIds = std::move(rec.uploadedUids);
+}
+
 bool EditorSceneRuntime::UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx, int32_t slot,
                                                    const EditorMaterialParams &slotParams,
                                                    const std::vector<uint8_t> *slotFaceMask)
@@ -3132,17 +3190,8 @@ bool EditorSceneRuntime::UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx
         tracedIndicesScratch, slotFaceMask);
     if (!slice.hasTraced)
     {
-        if (slot < 0 && ctx.surfaceIndex < m_uploadedSurfaces.size())
-        {
-            UploadedSurfaceState &state = m_uploadedSurfaces[ctx.surfaceIndex];
-            state.uploaded = false;
-            state.rawParams = slotParams;
-            state.effectiveParams = effectiveParams;
-            state.boundMaterial = material;
-            state.emitRayOnly = emissionMode.emitRayOnly;
-            state.suppressBaseEmission = emissionMode.suppressBaseSurfaceEmission;
-            state.hasActiveBake = materialBakes.Contains(material);
-        }
+        SurfaceUploadStateRecord skipped{ slotParams, effectiveParams, material, emissionMode };
+        RecordSkippedSurfaceState(ctx.surfaceIndex, slot, skipped);
         return true;
     }
 
@@ -3182,32 +3231,15 @@ bool EditorSceneRuntime::UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx
     {
         return false;
     }
-    if (slot < 0 && ctx.surfaceIndex < m_uploadedSurfaces.size())
+    if (slot < 0 && !wasSplit)
     {
-        if (!wasSplit)
-        {
-            uploadedUids.push_back(sliceSpan.mainUid);
-        }
-        QrGeometryUploadInfo probe = {};
-        ApplyEditorMaterial(effectiveParams, PassThroughTypeForSurface(ctx.surface.kind), probe);
-        UploadedSurfaceState &state = m_uploadedSurfaces[ctx.surfaceIndex];
-        state.uploaded = true;
-        state.hasCutoutBacking = hasCutoutBacking;
-        state.isChunkSplit = wasSplit;
-        state.isLiquidWaveSubdivided =
-            !isSkySurface &&
-            (probe.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_ONLY_REFLECT ||
-             probe.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT ||
-             probe.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_ACID_REFLECT_REFRACT);
-        state.passThrough = probe.passThroughType;
-        state.boundMaterial = material;
-        state.rawParams = slotParams;
-        state.effectiveParams = effectiveParams;
-        state.emitRayOnly = emissionMode.emitRayOnly;
-        state.suppressBaseEmission = emissionMode.suppressBaseSurfaceEmission;
-        state.hasActiveBake = materialBakes.Contains(material);
-        state.uploadedUniqueIds = std::move(uploadedUids);
+        uploadedUids.push_back(sliceSpan.mainUid);
     }
+    SurfaceUploadStateRecord rec{
+        slotParams, effectiveParams, material, emissionMode,
+        isSkySurface, hasCutoutBacking, wasSplit, std::move(uploadedUids),
+    };
+    RecordUploadedSurfaceState(ctx.surfaceIndex, slot, ctx.surface, std::move(rec));
     return true;
 }
 
@@ -3770,6 +3802,130 @@ bool EditorSceneRuntime::SurfaceUsesDirtyTexture(const EditorSurface &surface,
     return false;
 }
 
+struct EditorSceneRuntime::SurfacePlanDeltaInput
+{
+    const EditorMaterialParams &params;
+    const EditorMaterialParams &nextEffective;
+    const EditorSurfaceEmissionUploadMode &nextMode;
+    bool dirtyTex = false;
+    bool nextUploaded = false;
+    bool surfaceChanged = false;
+};
+
+bool EditorSceneRuntime::ShouldEscalateSplitSurfaceUv(size_t surfaceIndex,
+                                                      const EditorSurface &surface,
+                                                      const EditorMaterialParams &params,
+                                                      const UploadedSurfaceState &prev) const
+{
+    if (prev.isChunkSplit)
+    {
+        return true;
+    }
+    const std::vector<uint8_t> *faceMask =
+        (surfaceIndex < m_faceRenderMask.size() && !m_faceRenderMask[surfaceIndex].empty())
+            ? &m_faceRenderMask[surfaceIndex]
+            : nullptr;
+    return SplitSurfaceForceRasterized(surface, params.forceRasterize,
+                                       m_uploadedForceRasterizedAliasIds, faceMask)
+               .kind != ForceRasterSplitKind::AllTraced;
+}
+
+void EditorSceneRuntime::RecordSurfacePlanDelta(size_t surfaceIndex, const EditorSurface &surface,
+                                                const SurfacePlanDeltaInput &delta,
+                                                EditorMaterialUpdatePlan &plan) const
+{
+    const UploadedSurfaceState &prev = m_uploadedSurfaces[surfaceIndex];
+    plan.needsDtalRebuild |= HasDtalFieldsChanged(prev.rawParams, delta.params, delta.dirtyTex);
+    plan.needsMediumVolumes |= HasMediumVolumeFieldsChanged(prev.rawParams, delta.params);
+
+    if (delta.surfaceChanged && delta.nextUploaded)
+    {
+        plan.dirtySurfaces.push_back(surfaceIndex);
+        const EditorTexture *surfTex =
+            (surface.texture >= 0 && size_t(surface.texture) < scene.textures.size())
+                ? &scene.textures[size_t(surface.texture)]
+                : nullptr;
+        plan.needsCpuBake |= HasBakeKeyFieldsChanged(
+            prev.rawParams, delta.params, prev.hasActiveBake, HasTextureFullbright(surfTex));
+    }
+}
+
+bool EditorSceneRuntime::HasSurfaceMaterialChanged(
+    const UploadedSurfaceState &prev,
+    const EditorMaterialParams &params,
+    const EditorMaterialParams &nextEffective,
+    const EditorSurfaceEmissionUploadMode &nextMode,
+    bool dirtyTex)
+{
+    return dirtyTex || params != prev.rawParams || nextEffective != prev.effectiveParams ||
+           nextMode.emitRayOnly != prev.emitRayOnly ||
+           nextMode.suppressBaseSurfaceEmission != prev.suppressBaseEmission;
+}
+
+bool EditorSceneRuntime::ClassifySingleSurfaceMaterialChange(size_t surfaceIndex,
+                                                             EditorMaterialUpdatePlan &plan) const
+{
+    const EditorSurface &surface = scene.surfaces[surfaceIndex];
+    const EditorMaterialParams &params = materials.For(surface);
+    const UploadedSurfaceState &prev = m_uploadedSurfaces[surfaceIndex];
+    const bool nextSkipProxy = ShouldSkipMergedOverlayProxySurface(surface);
+    const bool nextHasGroups = SurfaceHasMaterialGroups(surfaceIndex);
+    if (nextSkipProxy != prev.skipProxy || nextHasGroups != prev.hasMaterialGroups)
+    {
+        plan.tier = EditorMaterialUpdateTier::FullStaticUpload;
+        return false;
+    }
+    if (nextSkipProxy)
+    {
+        return true;
+    }
+
+    QrGeometryUploadInfo ptProbe = {};
+    ApplyEditorMaterial(params, PassThroughTypeForSurface(surface.kind), ptProbe);
+    const SurfaceChangeProbe sp{
+        ShouldUploadStaticSurface(scene, surface, params),
+        prev.uploaded,
+        surface.isCutoutUnderlay && surface.kind != EditorSurfaceKind::Sky &&
+            HasEnabledSurfaceUnderlayStage(scene, surface, params),
+        prev.hasCutoutBacking,
+        IsLiquidWaveSubdividedSurface(surface, ptProbe.passThroughType),
+        prev.isLiquidWaveSubdivided,
+        SurfaceUsesDirtyTexture(surface, params),
+        ptProbe.passThroughType,
+        prev.passThrough,
+    };
+    const bool uvChanged = sp.nextUploaded && HasSurfaceUvTransformChanged(prev.rawParams, params);
+    const bool splitUvChanged =
+        uvChanged && ShouldEscalateSplitSurfaceUv(surfaceIndex, surface, params, prev);
+    if (IsSurfaceTier2Change(sp, prev.rawParams, params) || splitUvChanged)
+    {
+        plan.tier = EditorMaterialUpdateTier::FullStaticUpload;
+        return false;
+    }
+
+    const EditorSurfaceEmissionUploadMode nextMode = ResolveEditorSurfaceEmissionUploadMode(
+        scene, surface, params, settings.truelight > 0.0f, settings.emissiveNee);
+    const EditorMaterialParams nextEffective = MakeEffectiveSurfaceParams(params, nextMode);
+    const bool surfaceChanged =
+        HasSurfaceMaterialChanged(prev, params, nextEffective, nextMode, sp.dirtyTex);
+    if (nextHasGroups && surfaceChanged)
+    {
+        plan.tier = EditorMaterialUpdateTier::FullStaticUpload;
+        return false;
+    }
+
+    const SurfacePlanDeltaInput delta{
+        params, nextEffective, nextMode, sp.dirtyTex, sp.nextUploaded, surfaceChanged,
+    };
+    RecordSurfacePlanDelta(surfaceIndex, surface, delta, plan);
+    if (uvChanged)
+    {
+        plan.dirtyTexCoordSurfaces.push_back(surfaceIndex);
+        plan.needsTexCoordUpdate = true;
+    }
+    return true;
+}
+
 EditorMaterialUpdatePlan EditorSceneRuntime::ClassifyMaterialChanges(bool decorationsChanged) const
 {
     EditorMaterialUpdatePlan plan;
@@ -3786,83 +3942,9 @@ EditorMaterialUpdatePlan EditorSceneRuntime::ClassifyMaterialChanges(bool decora
 
     for (size_t i = 0; i < scene.surfaces.size(); i++)
     {
-        const EditorSurface &surface = scene.surfaces[i];
-        const EditorMaterialParams &params = materials.For(surface);
-        const UploadedSurfaceState &prev = m_uploadedSurfaces[i];
-        const bool nextSkipProxy = ShouldSkipMergedOverlayProxySurface(surface);
-        const bool nextHasGroups = SurfaceHasMaterialGroups(i);
-        if (nextSkipProxy != prev.skipProxy || nextHasGroups != prev.hasMaterialGroups)
+        if (!ClassifySingleSurfaceMaterialChange(i, plan))
         {
-            plan.tier = EditorMaterialUpdateTier::FullStaticUpload;
             return plan;
-        }
-        if (nextSkipProxy)
-        {
-            continue;
-        }
-
-        QrGeometryUploadInfo ptProbe = {};
-        ApplyEditorMaterial(params, PassThroughTypeForSurface(surface.kind), ptProbe);
-
-        const SurfaceChangeProbe sp{
-            ShouldUploadStaticSurface(scene, surface, params),
-            prev.uploaded,
-            surface.isCutoutUnderlay && surface.kind != EditorSurfaceKind::Sky &&
-                HasEnabledSurfaceUnderlayStage(scene, surface, params),
-            prev.hasCutoutBacking,
-            IsLiquidWaveSubdividedSurface(surface, ptProbe.passThroughType),
-            prev.isLiquidWaveSubdivided,
-            SurfaceUsesDirtyTexture(surface, params),
-            ptProbe.passThroughType,
-            prev.passThrough,
-        };
-        const bool uvChanged =
-            sp.nextUploaded && HasSurfaceUvTransformChanged(prev.rawParams, params);
-        const std::vector<uint8_t> *faceMask =
-            (i < m_faceRenderMask.size() && !m_faceRenderMask[i].empty())
-                ? &m_faceRenderMask[i]
-                : nullptr;
-        const bool splitUvChanged =
-            uvChanged &&
-            (prev.isChunkSplit ||
-             SplitSurfaceForceRasterized(surface, params.forceRasterize,
-                                         m_uploadedForceRasterizedAliasIds, faceMask)
-                     .kind != ForceRasterSplitKind::AllTraced);
-        if (IsSurfaceTier2Change(sp, prev.rawParams, params) || splitUvChanged)
-        {
-            plan.tier = EditorMaterialUpdateTier::FullStaticUpload;
-            return plan;
-        }
-
-        const EditorSurfaceEmissionUploadMode nextMode = ResolveEditorSurfaceEmissionUploadMode(
-            scene, surface, params, settings.truelight > 0.0f, settings.emissiveNee);
-        const EditorMaterialParams nextEffective = MakeEffectiveSurfaceParams(params, nextMode);
-        plan.needsDtalRebuild |= HasDtalFieldsChanged(prev.rawParams, params, sp.dirtyTex);
-        plan.needsMediumVolumes |= HasMediumVolumeFieldsChanged(prev.rawParams, params);
-
-        const bool surfaceChanged =
-            sp.dirtyTex || params != prev.rawParams || nextEffective != prev.effectiveParams ||
-            nextMode.emitRayOnly != prev.emitRayOnly ||
-            nextMode.suppressBaseSurfaceEmission != prev.suppressBaseEmission;
-        if (nextHasGroups && surfaceChanged)
-        {
-            plan.tier = EditorMaterialUpdateTier::FullStaticUpload;
-            return plan;
-        }
-        if (surfaceChanged && sp.nextUploaded)
-        {
-            plan.dirtySurfaces.push_back(i);
-            const EditorTexture *surfTex =
-                (surface.texture >= 0 && size_t(surface.texture) < scene.textures.size())
-                    ? &scene.textures[size_t(surface.texture)]
-                    : nullptr;
-            plan.needsCpuBake |= HasBakeKeyFieldsChanged(prev.rawParams, params, prev.hasActiveBake,
-                                                         HasTextureFullbright(surfTex));
-        }
-        if (uvChanged)
-        {
-            plan.dirtyTexCoordSurfaces.push_back(i);
-            plan.needsTexCoordUpdate = true;
         }
     }
 
@@ -3904,6 +3986,114 @@ bool EditorSceneRuntime::ApplyDirtyTextureRebakes(QrInstance instance,
     return true;
 }
 
+struct EditorSceneRuntime::IncrementalUpdateBatchContext
+{
+    QrInstance instance = nullptr;
+    const EditorAssetSource &assets;
+    QrMaterial fallbackMaterial = QR_NO_MATERIAL;
+    std::unordered_map<QrMaterial, uint32_t> totalRefs;
+    std::unordered_map<QrMaterial, uint32_t> dirtyRefs;
+    std::unordered_set<QrMaterial> claimedReusable;
+    std::vector<QrGeometryMaterialUpdateInfo> &outUpdates;
+    std::vector<UploadedSurfaceState> &outNextStates;
+};
+
+void EditorSceneRuntime::CountActiveBakeMaterialRefs(
+    const std::vector<size_t> &dirtySurfaces,
+    std::unordered_map<QrMaterial, uint32_t> &totalRefs,
+    std::unordered_map<QrMaterial, uint32_t> &dirtyRefs) const
+{
+    for (const UploadedSurfaceState &state : m_uploadedSurfaces)
+    {
+        if (state.uploaded && state.hasActiveBake && state.boundMaterial != QR_NO_MATERIAL)
+        {
+            totalRefs[state.boundMaterial]++;
+        }
+    }
+    for (size_t surfIdx : dirtySurfaces)
+    {
+        const UploadedSurfaceState &state = m_uploadedSurfaces[surfIdx];
+        if (state.uploaded && state.hasActiveBake && state.boundMaterial != QR_NO_MATERIAL)
+        {
+            dirtyRefs[state.boundMaterial]++;
+        }
+    }
+}
+
+QrMaterial EditorSceneRuntime::ResolveSurfacePoolFallback(
+    QrInstance instance, const EditorAssetSource &assets, const EditorSurface &surface,
+    const EditorMaterialParams &effectiveParams, const std::string &effectiveName,
+    QrMaterial fallbackMaterial)
+{
+    int32_t index = ResolveOrLoadTexture(instance, assets, effectiveParams.baseTexture);
+    if (index < 0 && !effectiveName.empty() && effectiveName != surface.textureName)
+    {
+        index = TextureIndexByName(effectiveName);
+    }
+    return (index >= 0 && size_t(index) < textureMaterials.size() &&
+            textureMaterials[size_t(index)] != QR_NO_MATERIAL)
+               ? textureMaterials[size_t(index)]
+               : SurfaceMaterial(surface, fallbackMaterial);
+}
+
+void EditorSceneRuntime::BuildSingleIncrementalSurfaceUpdate(IncrementalUpdateBatchContext &ctx,
+                                                             size_t surfIdx)
+{
+    const EditorSurface &surface = scene.surfaces[surfIdx];
+    const EditorMaterialParams &params = materials.For(surface);
+    const UploadedSurfaceState &prev = m_uploadedSurfaces[surfIdx];
+    const EditorSurfaceEmissionUploadMode emissionMode = ResolveEditorSurfaceEmissionUploadMode(
+        scene, surface, params, settings.truelight > 0.0f, settings.emissiveNee);
+    const EditorMaterialParams effectiveParams = MakeEffectiveSurfaceParams(params, emissionMode);
+
+    const bool canReuse = prev.hasActiveBake && prev.boundMaterial != QR_NO_MATERIAL &&
+                          ctx.dirtyRefs[prev.boundMaterial] == ctx.totalRefs[prev.boundMaterial] &&
+                          ctx.claimedReusable.find(prev.boundMaterial) == ctx.claimedReusable.end();
+    const QrMaterial reusable = canReuse ? prev.boundMaterial : QR_NO_MATERIAL;
+    const std::string &effectiveName = materials.EffectiveNameFor(surface);
+    const auto resolve = [&](const std::string &name) {
+        return ResolveOrLoadTexture(ctx.instance, ctx.assets, name);
+    };
+    QrMaterial material = materialBakes.GetOrReplace(
+        ctx.instance, effectiveName, effectiveParams, scene, resolve, reusable, false);
+    const bool isBake = material != QR_NO_MATERIAL;
+    if (isBake && material == reusable)
+    {
+        ctx.claimedReusable.insert(reusable);
+    }
+    if (!isBake)
+    {
+        material = ResolveSurfacePoolFallback(ctx.instance, ctx.assets, surface, effectiveParams,
+                                              effectiveName, ctx.fallbackMaterial);
+    }
+
+    QrGeometryUploadInfo upload = {};
+    upload.flags = surface.hasAuthoredNormals
+                       ? 0u
+                       : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
+    BuildSurfaceGeometryProps(surface, effectiveParams, emissionMode, material, upload);
+    if (!prev.uploadedUniqueIds.empty())
+    {
+        for (uint64_t uid : prev.uploadedUniqueIds)
+        {
+            ctx.outUpdates.push_back(BuildMaterialUpdateInfoFromUpload(uid, upload));
+        }
+    }
+    else
+    {
+        ctx.outUpdates.push_back(BuildMaterialUpdateInfoFromUpload(uint64_t(surfIdx) + 1u, upload));
+    }
+
+    UploadedSurfaceState &next = ctx.outNextStates[surfIdx];
+    next.passThrough = upload.passThroughType;
+    next.boundMaterial = material;
+    next.rawParams = params;
+    next.effectiveParams = effectiveParams;
+    next.emitRayOnly = emissionMode.emitRayOnly;
+    next.suppressBaseEmission = emissionMode.suppressBaseSurfaceEmission;
+    next.hasActiveBake = isBake;
+}
+
 bool EditorSceneRuntime::BuildIncrementalSurfaceUpdates(
     QrInstance instance, const EditorAssetSource &assets, const EditorMaterialUpdatePlan &plan,
     QrMaterial fallbackMaterial, std::vector<QrGeometryMaterialUpdateInfo> &outUpdates,
@@ -3916,98 +4106,15 @@ bool EditorSceneRuntime::BuildIncrementalSurfaceUpdates(
         return true;
     }
 
-    auto isCountableBake = [](const UploadedSurfaceState &state) {
-        return state.uploaded && state.hasActiveBake && state.boundMaterial != QR_NO_MATERIAL;
+    IncrementalUpdateBatchContext ctx{
+        instance, assets, fallbackMaterial, {}, {}, {}, outUpdates, outNextStates,
     };
-    std::unordered_map<QrMaterial, uint32_t> totalRefs;
-    std::unordered_map<QrMaterial, uint32_t> dirtyRefs;
-    for (const UploadedSurfaceState &state : m_uploadedSurfaces)
-    {
-        if (isCountableBake(state))
-        {
-            totalRefs[state.boundMaterial]++;
-        }
-    }
-    for (size_t surfIdx : plan.dirtySurfaces)
-    {
-        const UploadedSurfaceState &state = m_uploadedSurfaces[surfIdx];
-        if (isCountableBake(state))
-        {
-            dirtyRefs[state.boundMaterial]++;
-        }
-    }
-
-    auto resolvePoolFallback = [&](const EditorSurface &surface,
-                                   const EditorMaterialParams &effectiveParams,
-                                   const std::string &effectiveName) {
-        int32_t index = ResolveOrLoadTexture(instance, assets, effectiveParams.baseTexture);
-        if (index < 0 && !effectiveName.empty() && effectiveName != surface.textureName)
-        {
-            index = TextureIndexByName(effectiveName);
-        }
-        return (index >= 0 && size_t(index) < textureMaterials.size() &&
-                textureMaterials[size_t(index)] != QR_NO_MATERIAL)
-                   ? textureMaterials[size_t(index)]
-                   : SurfaceMaterial(surface, fallbackMaterial);
-    };
-
-    std::unordered_set<QrMaterial> claimedReusable;
-    const auto resolve = [&](const std::string &name) {
-        return ResolveOrLoadTexture(instance, assets, name);
-    };
+    CountActiveBakeMaterialRefs(plan.dirtySurfaces, ctx.totalRefs, ctx.dirtyRefs);
 
     outUpdates.reserve(plan.dirtySurfaces.size());
     for (size_t surfIdx : plan.dirtySurfaces)
     {
-        const EditorSurface &surface = scene.surfaces[surfIdx];
-        const EditorMaterialParams &params = materials.For(surface);
-        const UploadedSurfaceState &prev = m_uploadedSurfaces[surfIdx];
-        const EditorSurfaceEmissionUploadMode emissionMode = ResolveEditorSurfaceEmissionUploadMode(
-            scene, surface, params, settings.truelight > 0.0f, settings.emissiveNee);
-        const EditorMaterialParams effectiveParams = MakeEffectiveSurfaceParams(params, emissionMode);
-
-        const bool canReuse = prev.hasActiveBake && prev.boundMaterial != QR_NO_MATERIAL &&
-                              dirtyRefs[prev.boundMaterial] == totalRefs[prev.boundMaterial] &&
-                              claimedReusable.find(prev.boundMaterial) == claimedReusable.end();
-        const QrMaterial reusable = canReuse ? prev.boundMaterial : QR_NO_MATERIAL;
-        const std::string &effectiveName = materials.EffectiveNameFor(surface);
-        QrMaterial material = materialBakes.GetOrReplace(
-            instance, effectiveName, effectiveParams, scene, resolve, reusable, false);
-        const bool isBake = material != QR_NO_MATERIAL;
-        if (isBake && material == reusable)
-        {
-            claimedReusable.insert(reusable);
-        }
-        if (!isBake)
-        {
-            material = resolvePoolFallback(surface, effectiveParams, effectiveName);
-        }
-
-        QrGeometryUploadInfo upload = {};
-        upload.flags = surface.hasAuthoredNormals
-                           ? 0u
-                           : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
-        BuildSurfaceGeometryProps(surface, effectiveParams, emissionMode, material, upload);
-        if (!prev.uploadedUniqueIds.empty())
-        {
-            for (uint64_t uid : prev.uploadedUniqueIds)
-            {
-                outUpdates.push_back(BuildMaterialUpdateInfoFromUpload(uid, upload));
-            }
-        }
-        else
-        {
-            outUpdates.push_back(BuildMaterialUpdateInfoFromUpload(uint64_t(surfIdx) + 1u, upload));
-        }
-
-        UploadedSurfaceState &next = outNextStates[surfIdx];
-        next.passThrough = upload.passThroughType;
-        next.boundMaterial = material;
-        next.rawParams = params;
-        next.effectiveParams = effectiveParams;
-        next.emitRayOnly = emissionMode.emitRayOnly;
-        next.suppressBaseEmission = emissionMode.suppressBaseSurfaceEmission;
-        next.hasActiveBake = isBake;
+        BuildSingleIncrementalSurfaceUpdate(ctx, surfIdx);
     }
     return true;
 }

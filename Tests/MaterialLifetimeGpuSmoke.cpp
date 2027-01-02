@@ -1035,6 +1035,31 @@ bool RunTest3ReplaceMaterialContents(LifetimeHarness &h, QrMaterial &staticMat)
                    "zero Vulkan validation errors after 40 qrReplaceMaterialContents calls");
 }
 
+QrGeometryMaterialUpdateInfo BuildTest4MaterialUpdate(uint32_t i,
+                                                      QrMaterial staticMat,
+                                                      QrMaterial altMat)
+{
+    QrGeometryMaterialUpdateInfo upd = {};
+    upd.staticUniqueID = 1ull;
+    upd.updateMask = QR_GEOMETRY_MATERIAL_UPDATE_ALL_BITS;
+    upd.geomMaterial.layerMaterials[0] = (i % 2u == 0u) ? altMat : staticMat;
+    upd.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    upd.layerColors[0] = { (i % 3u == 0u) ? 0.2f : 1.0f,
+                           (i % 3u == 1u) ? 0.2f : 1.0f,
+                           (i % 3u == 2u) ? 0.2f : 1.0f, 1.0f };
+    upd.defaultRoughness = 0.15f + 0.01f * float(i % 50u);
+    upd.defaultMetallicity = (i % 4u == 0u) ? 0.8f : 0.0f;
+    upd.defaultEmission = 4.0f;
+    upd.passThroughType = (i % 5u == 0u) ? QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR
+                                         : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    upd.subsurfaceColor = { 1.0f, 0.3f, 0.2f };
+    upd.subsurfaceRadius = 0.05f;
+    upd.subsurfaceStrength = (i % 6u == 0u) ? 0.5f : 0.0f;
+    upd.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT |
+                ((i % 6u == 0u) ? QR_GEOMETRY_UPLOAD_SUBSURFACE_BIT : 0u);
+    return upd;
+}
+
 bool RunTest4UpdateGeometryMaterials(LifetimeHarness &h, QrMaterial staticMat)
 {
     static constexpr uint8_t kWhite[4] = { 240u, 240u, 240u, 255u };
@@ -1046,24 +1071,7 @@ bool RunTest4UpdateGeometryMaterials(LifetimeHarness &h, QrMaterial staticMat)
 
     for (uint32_t i = 0u; i < 60u; i++)
     {
-        QrGeometryMaterialUpdateInfo upd = {};
-        upd.staticUniqueID = 1ull;
-        upd.updateMask = QR_GEOMETRY_MATERIAL_UPDATE_ALL_BITS;
-        upd.geomMaterial.layerMaterials[0] = (i % 2u == 0u) ? altMat : staticMat;
-        upd.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-        upd.layerColors[0] = { (i % 3u == 0u) ? 0.2f : 1.0f,
-                               (i % 3u == 1u) ? 0.2f : 1.0f,
-                               (i % 3u == 2u) ? 0.2f : 1.0f, 1.0f };
-        upd.defaultRoughness = 0.15f + 0.01f * float(i % 50u);
-        upd.defaultMetallicity = (i % 4u == 0u) ? 0.8f : 0.0f;
-        upd.defaultEmission = 4.0f;
-        upd.passThroughType = (i % 5u == 0u) ? QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR
-                                             : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-        upd.subsurfaceColor = { 1.0f, 0.3f, 0.2f };
-        upd.subsurfaceRadius = 0.05f;
-        upd.subsurfaceStrength = (i % 6u == 0u) ? 0.5f : 0.0f;
-        upd.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT |
-                    ((i % 6u == 0u) ? QR_GEOMETRY_UPLOAD_SUBSURFACE_BIT : 0u);
+        const QrGeometryMaterialUpdateInfo upd = BuildTest4MaterialUpdate(i, staticMat, altMat);
         if (!CheckQr(qrUpdateGeometryMaterials(h.Instance(), 1u, &upd),
                      "Test 4 update geometry material") ||
             !h.StartFrame() || !h.SubmitFrame(true))
@@ -1112,20 +1120,31 @@ bool RunTest4UpdateGeometryMaterials(LifetimeHarness &h, QrMaterial staticMat)
     return ok;
 }
 
-bool RunTest5OutOfFrameDestroyAnd4kAllocation(LifetimeHarness &h)
+bool RunTest5RepeatedOutOfFrameDestroy(LifetimeHarness &h,
+                                       const uint8_t colorA[4],
+                                       const uint8_t colorB[4])
 {
-    static constexpr uint8_t kCyan[4] = { 20u, 220u, 220u, 255u };
-    static constexpr uint8_t kMagenta[4] = { 220u, 20u, 220u, 255u };
-
     for (uint32_t i = 0u; i < 30u; i++)
     {
         QrMaterial tmp = QR_NO_MATERIAL;
-        if (!CreateSolidMaterial(h.Instance(), 512u, 512u, (i & 1u) ? kCyan : kMagenta, tmp) ||
+        if (!CreateSolidMaterial(h.Instance(), 512u, 512u, (i & 1u) ? colorA : colorB, tmp) ||
             !CheckQr(qrDestroyMaterial(h.Instance(), tmp), "Test 5 out-of-frame destroy") ||
             !h.StartFrame() || !h.SubmitFrame(true))
         {
             return false;
         }
+    }
+    return true;
+}
+
+bool RunTest5OutOfFrameDestroyAnd4kAllocation(LifetimeHarness &h)
+{
+    static constexpr uint8_t kCyan[4] = { 20u, 220u, 220u, 255u };
+    static constexpr uint8_t kMagenta[4] = { 220u, 20u, 220u, 255u };
+
+    if (!RunTest5RepeatedOutOfFrameDestroy(h, kCyan, kMagenta))
+    {
+        return false;
     }
 
     // 4096x4096 RGBA8 mipmapped (~85.3 MiB) verifies removal of the 64 MiB VMA buddy ceiling.

@@ -392,6 +392,14 @@ private:
     uint32_t GetAllGeometryCount() const;
 
 private:
+    struct StaticGeomMaterialState;
+    void ApplyStaticMaterialUpdateFields(uint32_t simpleIndex,
+                                         const QrGeometryMaterialUpdateInfo &updateInfo,
+                                         std::span<const MaterialTextures, 3> resolvedMaterials,
+                                         StaticGeomMaterialPatch &patch);
+    static void RebuildStaticMaterialDerivedPatch(const StaticGeomMaterialState &state,
+                                                  StaticGeomMaterialPatch &patch);
+
     struct MaterialRef
     {
         uint32_t simpleIndex;

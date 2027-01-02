@@ -623,6 +623,35 @@ bool qray::Scene::UpdateMaterial(const QrGeometryMaterialUpdateInfo &updateInfo)
     return true;
 }
 
+namespace
+{
+
+void RecordStaticLiquidSimpleIndex(
+    rgl::unordered_map<uint64_t, uint32_t> &primaryMap,
+    rgl::unordered_map<uint64_t, std::vector<uint32_t>> &extraMap,
+    uint64_t uniqueID,
+    uint64_t sourceUniqueID,
+    uint32_t simpleIndex)
+{
+    if (simpleIndex == UINT32_MAX)
+    {
+        return;
+    }
+    const auto [it, inserted] = primaryMap.emplace(uniqueID, simpleIndex);
+    (void)it;
+    if (!inserted)
+    {
+        const uint64_t ownerId = sourceUniqueID != 0u ? sourceUniqueID : uniqueID;
+        extraMap[ownerId].push_back(simpleIndex);
+    }
+    else if (sourceUniqueID != 0u && sourceUniqueID != uniqueID)
+    {
+        extraMap[sourceUniqueID].push_back(simpleIndex);
+    }
+}
+
+} // namespace
+
 void qray::Scene::FlushPendingStaticLiquids(const float sceneUp[3])
 {
     if (pendingStaticLiquids.empty())
@@ -648,24 +677,6 @@ void qray::Scene::FlushPendingStaticLiquids(const float sceneUp[3])
         out.RefreshPointers();
         const bool isWave = (i < waveResult.outputIsWaveSurface.size()) && waveResult.outputIsWaveSurface[i];
 
-        auto recordStaticLiquidIndex = [&](uint32_t idx) {
-            if (idx == UINT32_MAX)
-            {
-                return;
-            }
-            const auto [it, inserted] = staticUniqueIDToSimpleIndex.emplace(out.info.uniqueID, idx);
-            (void)it;
-            if (!inserted)
-            {
-                const uint64_t ownerId = out.sourceUniqueID != 0u ? out.sourceUniqueID : out.info.uniqueID;
-                staticUniqueIDToExtraSimpleIndices[ownerId].push_back(idx);
-            }
-            else if (out.sourceUniqueID != 0u && out.sourceUniqueID != out.info.uniqueID)
-            {
-                staticUniqueIDToExtraSimpleIndices[out.sourceUniqueID].push_back(idx);
-            }
-        };
-
         if (isWave && batchCursor < waveResult.batches.size())
         {
             LiquidWaveGeomSlotMeta slotMeta = {};
@@ -675,7 +686,9 @@ void qray::Scene::FlushPendingStaticLiquids(const float sceneUp[3])
 
             if (simpleIndex != UINT32_MAX)
             {
-                recordStaticLiquidIndex(simpleIndex);
+                RecordStaticLiquidSimpleIndex(
+                    staticUniqueIDToSimpleIndex, staticUniqueIDToExtraSimpleIndices,
+                    out.info.uniqueID, out.sourceUniqueID, simpleIndex);
                 meta.baseSlot0Vertex = slotMeta.baseSlot0Vertex;
                 meta.ringStrideVertices = slotMeta.ringStrideVertices;
                 meta.filter = slotMeta.filter;
@@ -694,14 +707,18 @@ void qray::Scene::FlushPendingStaticLiquids(const float sceneUp[3])
             {
                 meta.restVertexCount = 0u;
                 const uint32_t fallbackSimple = asManager->AddStaticGeometry(fallbackFrameIndex, out.info, true);
-                recordStaticLiquidIndex(fallbackSimple);
+                RecordStaticLiquidSimpleIndex(
+                    staticUniqueIDToSimpleIndex, staticUniqueIDToExtraSimpleIndices,
+                    out.info.uniqueID, out.sourceUniqueID, fallbackSimple);
             }
         }
         else
         {
             const uint32_t simpleIndex =
                 asManager->AddStaticGeometry(fallbackFrameIndex, out.info, allPreSmoothed);
-            recordStaticLiquidIndex(simpleIndex);
+            RecordStaticLiquidSimpleIndex(
+                staticUniqueIDToSimpleIndex, staticUniqueIDToExtraSimpleIndices,
+                out.info.uniqueID, out.sourceUniqueID, simpleIndex);
         }
     }
 

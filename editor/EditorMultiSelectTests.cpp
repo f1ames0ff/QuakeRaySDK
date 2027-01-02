@@ -21486,63 +21486,68 @@ EditorSurface MakeQuadTestSurface(int32_t texIdx, const std::string &texName,
     return s;
 }
 
-bool VerifyTier0ScalarAndBakeUpdates(EditorSceneRuntime &rt, const EditorAssetSource &assets,
-                                     QrInstance fakeInstance, QrMaterial fallbackMat,
-                                     int32_t wallMatIdx, int32_t waterMatIdx)
+bool VerifyTier0ScalarOnlyUpdate(EditorSceneRuntime &rt, const EditorAssetSource &assets,
+                                 QrInstance fakeInstance, QrMaterial fallbackMat,
+                                 int32_t wallMatIdx)
 {
     EditorIncrementalUpdateResult res;
-
-    // 1. Pure scalars: live drag allowed, 0 static re-uploads.
     ResetRuntimeUploadLog(true);
     rt.materials.At(size_t(wallMatIdx)).roughnessOverride = 0.25f;
     rt.materials.At(size_t(wallMatIdx)).metalnessFactor = 0.6f;
     rt.materials.At(size_t(wallMatIdx)).parallaxScale = 0.08f;
-    EditorMaterialUpdatePlan plan = rt.ClassifyMaterialChanges(false);
-    if (!Check(plan.tier == EditorMaterialUpdateTier::GpuOnlyFast && !plan.needsCpuBake,
-               "pure scalar tweak must be GpuOnlyFast without CPU bake") ||
-        !Check(rt.ApplyIncrementalMaterialUpdates(fakeInstance, assets, fallbackMat,
-                                                  g_destroyedTestMaterials, res) &&
-                   !res.didFullStaticUpload && g_testBeginStaticCount == 0u &&
-                   g_testGeomMaterialUpdateCount == 1u,
-               "pure scalar tweak must use qrUpdateGeometryMaterials with 0 static uploads"))
-    {
-        return false;
-    }
+    const EditorMaterialUpdatePlan plan = rt.ClassifyMaterialChanges(false);
+    return Check(plan.tier == EditorMaterialUpdateTier::GpuOnlyFast && !plan.needsCpuBake,
+                 "pure scalar tweak must be GpuOnlyFast without CPU bake") &&
+           Check(rt.ApplyIncrementalMaterialUpdates(fakeInstance, assets, fallbackMat,
+                                                    g_destroyedTestMaterials, res) &&
+                     !res.didFullStaticUpload && g_testBeginStaticCount == 0u &&
+                     g_testGeomMaterialUpdateCount == 1u,
+                 "pure scalar tweak must use qrUpdateGeometryMaterials with 0 static uploads");
+}
 
-    // 2. Add normal map + AI upscale x2: handle preserved via qrReplaceMaterialContents.
+bool VerifyTier0AddNormalMapBake(EditorSceneRuntime &rt, const EditorAssetSource &assets,
+                                 QrInstance fakeInstance, QrMaterial fallbackMat,
+                                 int32_t wallMatIdx)
+{
+    EditorIncrementalUpdateResult res;
     ResetRuntimeUploadLog(true);
     rt.materials.At(size_t(wallMatIdx)).normalTexture = "textures/wall_n";
-    plan = rt.ClassifyMaterialChanges(false);
-    if (!Check(plan.tier == EditorMaterialUpdateTier::GpuOnlyFast && plan.needsCpuBake,
-               "adding normal map must request CPU bake on GpuOnlyFast") ||
-        !Check(rt.ApplyIncrementalMaterialUpdates(fakeInstance, assets, fallbackMat,
-                                                  g_destroyedTestMaterials, res) &&
-                   !res.didFullStaticUpload && g_testBeginStaticCount == 0u &&
-                   g_testGeomMaterialUpdateCount == 1u,
-               "adding normal map must not trigger static re-upload"))
-    {
-        return false;
-    }
+    const EditorMaterialUpdatePlan plan = rt.ClassifyMaterialChanges(false);
+    return Check(plan.tier == EditorMaterialUpdateTier::GpuOnlyFast && plan.needsCpuBake,
+                 "adding normal map must request CPU bake on GpuOnlyFast") &&
+           Check(rt.ApplyIncrementalMaterialUpdates(fakeInstance, assets, fallbackMat,
+                                                    g_destroyedTestMaterials, res) &&
+                     !res.didFullStaticUpload && g_testBeginStaticCount == 0u &&
+                     g_testGeomMaterialUpdateCount == 1u,
+                 "adding normal map must not trigger static re-upload");
+}
+
+bool VerifyTier0UpscaledTextureRebake(EditorSceneRuntime &rt, const EditorAssetSource &assets,
+                                      QrInstance fakeInstance, QrMaterial fallbackMat)
+{
+    EditorIncrementalUpdateResult res;
     ResetRuntimeUploadLog(true);
     rt.scene.textures[0] = MakeSolidTestTexture("textures/wall", 16u, 16u, 200u, 190u, 180u);
     rt.MarkTextureContentReplaced(0);
-    plan = rt.ClassifyMaterialChanges(false);
-    if (!Check(plan.tier == EditorMaterialUpdateTier::GpuOnlyFast && plan.needsCpuBake,
-               "dirty upscaled texture referenced by bake must mark needsCpuBake") ||
-        !Check(rt.ApplyIncrementalMaterialUpdates(fakeInstance, assets, fallbackMat,
-                                                  g_destroyedTestMaterials, res) &&
-                   !res.didFullStaticUpload && g_testBeginStaticCount == 0u &&
-                   g_testMaterialReplaceCount >= 1u && g_lastBakedWidth == 16u &&
-                   g_lastBakedHeight == 16u,
-               "upscaled texture must rebake in-place via qrReplaceMaterialContents"))
-    {
-        return false;
-    }
+    const EditorMaterialUpdatePlan plan = rt.ClassifyMaterialChanges(false);
+    return Check(plan.tier == EditorMaterialUpdateTier::GpuOnlyFast && plan.needsCpuBake,
+                 "dirty upscaled texture referenced by bake must mark needsCpuBake") &&
+           Check(rt.ApplyIncrementalMaterialUpdates(fakeInstance, assets, fallbackMat,
+                                                    g_destroyedTestMaterials, res) &&
+                     !res.didFullStaticUpload && g_testBeginStaticCount == 0u &&
+                     g_testMaterialReplaceCount >= 1u && g_lastBakedWidth == 16u &&
+                     g_lastBakedHeight == 16u,
+                 "upscaled texture must rebake in-place via qrReplaceMaterialContents");
+}
 
-    // 3. UV transform on non-liquid uses qrUpdateGeometryTexCoords; on liquid -> Tier 2.
+bool VerifyTier0UvAndLiquidEscalation(EditorSceneRuntime &rt, const EditorAssetSource &assets,
+                                      QrInstance fakeInstance, QrMaterial fallbackMat,
+                                      int32_t wallMatIdx, int32_t waterMatIdx)
+{
+    EditorIncrementalUpdateResult res;
     ResetRuntimeUploadLog(true);
     rt.materials.At(size_t(wallMatIdx)).textureScaleU = 2.0f;
-    plan = rt.ClassifyMaterialChanges(false);
+    const EditorMaterialUpdatePlan plan = rt.ClassifyMaterialChanges(false);
     if (!Check(plan.tier == EditorMaterialUpdateTier::GpuOnlyFast && plan.needsTexCoordUpdate,
                "non-liquid UV change must be Tier 0 texcoord update") ||
         !Check(rt.ApplyIncrementalMaterialUpdates(fakeInstance, assets, fallbackMat,
@@ -21559,6 +21564,17 @@ bool VerifyTier0ScalarAndBakeUpdates(EditorSceneRuntime &rt, const EditorAssetSo
               "subdivided liquid UV change must escalate to FullStaticUpload");
     rt.materials.At(size_t(waterMatIdx)).textureOffsetU = 0.0f;
     return liquidEscalates;
+}
+
+bool VerifyTier0ScalarAndBakeUpdates(EditorSceneRuntime &rt, const EditorAssetSource &assets,
+                                     QrInstance fakeInstance, QrMaterial fallbackMat,
+                                     int32_t wallMatIdx, int32_t waterMatIdx)
+{
+    return VerifyTier0ScalarOnlyUpdate(rt, assets, fakeInstance, fallbackMat, wallMatIdx) &&
+           VerifyTier0AddNormalMapBake(rt, assets, fakeInstance, fallbackMat, wallMatIdx) &&
+           VerifyTier0UpscaledTextureRebake(rt, assets, fakeInstance, fallbackMat) &&
+           VerifyTier0UvAndLiquidEscalation(rt, assets, fakeInstance, fallbackMat, wallMatIdx,
+                                            waterMatIdx);
 }
 
 bool VerifyTier1SecondaryUpdates(EditorSceneRuntime &rt, const EditorAssetSource &assets,

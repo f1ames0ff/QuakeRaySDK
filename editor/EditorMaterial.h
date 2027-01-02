@@ -655,6 +655,9 @@ private:
         bool used = false;
     };
 
+    static bool KeyReferencesTexture(const Key &k, int32_t textureIndex);
+    static void ApplyParamsToBakeKey(const EditorMaterialParams &params, Key &nextKey);
+
     std::vector<Entry> m_entries;
 };
 

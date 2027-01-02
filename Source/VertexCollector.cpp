@@ -1640,41 +1640,13 @@ void VertexCollector::RemoveMaterialDependency( uint32_t simpleIndex,
     }
 }
 
-bool VertexCollector::UpdateStaticMaterial( uint32_t                               simpleIndex,
-                                            const QrGeometryMaterialUpdateInfo&    updateInfo,
-                                            std::span< const MaterialTextures, 3 > resolvedMaterials )
+void VertexCollector::ApplyStaticMaterialUpdateFields(
+    uint32_t                               simpleIndex,
+    const QrGeometryMaterialUpdateInfo&    updateInfo,
+    std::span< const MaterialTextures, 3 > resolvedMaterials,
+    StaticGeomMaterialPatch&               patch )
 {
-    using FT = VertexCollectorFilterTypeFlagBits;
-
-    if( simpleIndex >= staticGeomStates.size() )
-    {
-        return false;
-    }
-
-    if( updateInfo.updateMask == 0u )
-    {
-        return true;
-    }
-
     StaticGeomMaterialState& state = staticGeomStates[ simpleIndex ];
-    const QrGeometryPassThroughType nextPassThrough =
-        ( updateInfo.updateMask & QR_GEOMETRY_MATERIAL_UPDATE_FLAGS_BIT ) != 0u
-            ? updateInfo.passThroughType
-            : state.passThroughType;
-
-    QrGeometryUploadInfo bucketProbe = {};
-    bucketProbe.geomType             = QR_GEOMETRY_TYPE_STATIC;
-    bucketProbe.passThroughType      = nextPassThrough;
-    bucketProbe.visibilityType       = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-    const VertexCollectorFilterTypeFlags nextGeomFlags =
-        VertexCollectorFilterTypeFlags_GetForGeometry( bucketProbe );
-    if( ( nextGeomFlags & FT::MASK_PASS_THROUGH_GROUP ) !=
-        ( state.geomFlags & FT::MASK_PASS_THROUGH_GROUP ) )
-    {
-        return false;
-    }
-
-    StaticGeomMaterialPatch patch = {};
     if( ( updateInfo.updateMask & QR_GEOMETRY_MATERIAL_UPDATE_MATERIALS_BIT ) != 0u )
     {
         for( uint32_t layer = 0; layer < MATERIALS_MAX_LAYER_COUNT; layer++ )
@@ -1693,7 +1665,7 @@ bool VertexCollector::UpdateStaticMaterial( uint32_t                            
             }
         }
         state.layer0HasEmissive = resolvedMaterials[ 0 ].hasEmissive;
-        patch.updateMaterials = true;
+        patch.updateMaterials   = true;
     }
 
     if( ( updateInfo.updateMask & QR_GEOMETRY_MATERIAL_UPDATE_COLORS_BIT ) != 0u )
@@ -1741,53 +1713,88 @@ bool VertexCollector::UpdateStaticMaterial( uint32_t                            
     {
         state.waterParams = updateInfo.waterParams;
     }
+}
 
-    const bool recomputeDerived =
-        ( updateInfo.updateMask & ( QR_GEOMETRY_MATERIAL_UPDATE_MATERIALS_BIT |
-                                    QR_GEOMETRY_MATERIAL_UPDATE_COLORS_BIT |
-                                    QR_GEOMETRY_MATERIAL_UPDATE_PBR_SCALARS_BIT |
-                                    QR_GEOMETRY_MATERIAL_UPDATE_FLAGS_BIT |
-                                    QR_GEOMETRY_MATERIAL_UPDATE_SUBSURFACE_BIT |
-                                    QR_GEOMETRY_MATERIAL_UPDATE_WATER_PARAMS_BIT ) ) != 0u;
-    if( recomputeDerived )
+void VertexCollector::RebuildStaticMaterialDerivedPatch( const StaticGeomMaterialState& state,
+                                                         StaticGeomMaterialPatch&       patch )
+{
+    QrGeometryUploadInfo tmp = {};
+    tmp.flags                = state.uploadFlags;
+    tmp.passThroughType      = state.passThroughType;
+    for( uint32_t layer = 0; layer < MATERIALS_MAX_LAYER_COUNT; layer++ )
     {
-        QrGeometryUploadInfo tmp = {};
-        tmp.flags                = state.uploadFlags;
-        tmp.passThroughType      = state.passThroughType;
-        for( uint32_t layer = 0; layer < MATERIALS_MAX_LAYER_COUNT; layer++ )
-        {
-            tmp.layerColors[ layer ]        = state.layerColors[ layer ];
-            tmp.layerBlendingTypes[ layer ] = state.layerBlendingTypes[ layer ];
-        }
-        tmp.subsurfaceColor    = state.subsurfaceColor;
-        tmp.subsurfaceRadius   = state.subsurfaceRadius;
-        tmp.subsurfaceStrength = state.subsurfaceStrength;
-        tmp.waterParams        = state.waterParams;
+        tmp.layerColors[ layer ]        = state.layerColors[ layer ];
+        tmp.layerBlendingTypes[ layer ] = state.layerBlendingTypes[ layer ];
+    }
+    tmp.subsurfaceColor    = state.subsurfaceColor;
+    tmp.subsurfaceRadius   = state.subsurfaceRadius;
+    tmp.subsurfaceStrength = state.subsurfaceStrength;
+    tmp.waterParams        = state.waterParams;
 
-        ShGeometryInstance rebuilt = {};
-        rebuilt.flags = GetMaterialsBlendFlags( tmp.layerBlendingTypes, MATERIALS_MAX_LAYER_COUNT ) |
-                        GetGeometryInstanceUploadFlags( tmp, state.geomFlags );
-        const bool hasActualRayOnlyEmission =
-            ( state.defaultEmission > 0.0f ) || state.layer0HasEmissive;
-        if( !hasActualRayOnlyEmission )
-        {
-            rebuilt.flags &= ~uint32_t( GEOM_INST_FLAG_EMISSION_RAY_ONLY );
-        }
-        ApplySubsurfaceInstanceParams( tmp, rebuilt );
-        for( uint32_t layer = 0; layer < MATERIALS_MAX_LAYER_COUNT; layer++ )
-        {
-            memcpy( rebuilt.materialColors[ layer ],
-                    tmp.layerColors[ layer ].data,
-                    sizeof( tmp.layerColors[ layer ].data ) );
-        }
-        ApplyWaterInstanceParams( tmp, rebuilt );
+    ShGeometryInstance rebuilt = {};
+    rebuilt.flags = GetMaterialsBlendFlags( tmp.layerBlendingTypes, MATERIALS_MAX_LAYER_COUNT ) |
+                    GetGeometryInstanceUploadFlags( tmp, state.geomFlags );
+    if( state.defaultEmission <= 0.0f && !state.layer0HasEmissive )
+    {
+        rebuilt.flags &= ~uint32_t( GEOM_INST_FLAG_EMISSION_RAY_ONLY );
+    }
+    ApplySubsurfaceInstanceParams( tmp, rebuilt );
+    for( uint32_t layer = 0; layer < MATERIALS_MAX_LAYER_COUNT; layer++ )
+    {
+        memcpy( rebuilt.materialColors[ layer ],
+                tmp.layerColors[ layer ].data,
+                sizeof( tmp.layerColors[ layer ].data ) );
+    }
+    ApplyWaterInstanceParams( tmp, rebuilt );
 
-        memcpy( patch.materialColors, rebuilt.materialColors, sizeof( patch.materialColors ) );
-        patch.materialFlags           = rebuilt.flags;
-        patch.subsurfacePacked        = rebuilt.subsurfacePacked;
-        patch.updateColors            = true;
-        patch.updateFlags             = true;
-        patch.updateSubsurfaceOrWater = true;
+    memcpy( patch.materialColors, rebuilt.materialColors, sizeof( patch.materialColors ) );
+    patch.materialFlags           = rebuilt.flags;
+    patch.subsurfacePacked        = rebuilt.subsurfacePacked;
+    patch.updateColors            = true;
+    patch.updateFlags             = true;
+    patch.updateSubsurfaceOrWater = true;
+}
+
+bool VertexCollector::UpdateStaticMaterial( uint32_t                               simpleIndex,
+                                            const QrGeometryMaterialUpdateInfo&    updateInfo,
+                                            std::span< const MaterialTextures, 3 > resolvedMaterials )
+{
+    using FT = VertexCollectorFilterTypeFlagBits;
+
+    if( simpleIndex >= staticGeomStates.size() )
+    {
+        return false;
+    }
+
+    if( updateInfo.updateMask == 0u )
+    {
+        return true;
+    }
+
+    StaticGeomMaterialState& state = staticGeomStates[ simpleIndex ];
+    const QrGeometryPassThroughType nextPassThrough =
+        ( updateInfo.updateMask & QR_GEOMETRY_MATERIAL_UPDATE_FLAGS_BIT ) != 0u
+            ? updateInfo.passThroughType
+            : state.passThroughType;
+
+    QrGeometryUploadInfo bucketProbe = {};
+    bucketProbe.geomType             = QR_GEOMETRY_TYPE_STATIC;
+    bucketProbe.passThroughType      = nextPassThrough;
+    bucketProbe.visibilityType       = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    const VertexCollectorFilterTypeFlags nextGeomFlags =
+        VertexCollectorFilterTypeFlags_GetForGeometry( bucketProbe );
+    if( ( nextGeomFlags & FT::MASK_PASS_THROUGH_GROUP ) !=
+        ( state.geomFlags & FT::MASK_PASS_THROUGH_GROUP ) )
+    {
+        return false;
+    }
+
+    StaticGeomMaterialPatch patch = {};
+    ApplyStaticMaterialUpdateFields( simpleIndex, updateInfo, resolvedMaterials, patch );
+
+    if( ( updateInfo.updateMask & QR_GEOMETRY_MATERIAL_UPDATE_ALL_BITS ) != 0u )
+    {
+        RebuildStaticMaterialDerivedPatch( state, patch );
     }
 
     geomInfoMgr->UpdateStaticGeomMaterial( simpleIndex, patch );

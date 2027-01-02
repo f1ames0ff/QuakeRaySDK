@@ -656,6 +656,38 @@ private:
         std::vector<uint64_t> uploadedUniqueIds;
     };
 
+    struct SurfaceUploadStateRecord;
+    struct SurfacePlanDeltaInput;
+    struct IncrementalUpdateBatchContext;
+
+    void RecordSkippedSurfaceState(size_t surfaceIndex, int32_t slot,
+                                   const SurfaceUploadStateRecord &rec);
+    void RecordUploadedSurfaceState(size_t surfaceIndex, int32_t slot,
+                                    const EditorSurface &surface,
+                                    SurfaceUploadStateRecord rec);
+    bool ShouldEscalateSplitSurfaceUv(size_t surfaceIndex, const EditorSurface &surface,
+                                      const EditorMaterialParams &params,
+                                      const UploadedSurfaceState &prev) const;
+    static bool HasSurfaceMaterialChanged(const UploadedSurfaceState &prev,
+                                          const EditorMaterialParams &params,
+                                          const EditorMaterialParams &nextEffective,
+                                          const EditorSurfaceEmissionUploadMode &nextMode,
+                                          bool dirtyTex);
+    bool ClassifySingleSurfaceMaterialChange(size_t surfaceIndex,
+                                             EditorMaterialUpdatePlan &plan) const;
+    void RecordSurfacePlanDelta(size_t surfaceIndex, const EditorSurface &surface,
+                                const SurfacePlanDeltaInput &delta,
+                                EditorMaterialUpdatePlan &plan) const;
+    void CountActiveBakeMaterialRefs(const std::vector<size_t> &dirtySurfaces,
+                                     std::unordered_map<QrMaterial, uint32_t> &totalRefs,
+                                     std::unordered_map<QrMaterial, uint32_t> &dirtyRefs) const;
+    QrMaterial ResolveSurfacePoolFallback(QrInstance instance, const EditorAssetSource &assets,
+                                          const EditorSurface &surface,
+                                          const EditorMaterialParams &effectiveParams,
+                                          const std::string &effectiveName,
+                                          QrMaterial fallbackMaterial);
+    void BuildSingleIncrementalSurfaceUpdate(IncrementalUpdateBatchContext &ctx, size_t surfIdx);
+
     bool SurfaceUsesDirtyTexture(const EditorSurface &surface,
                                  const EditorMaterialParams &params) const;
     void BuildSurfaceGeometryProps(const EditorSurface &surface,

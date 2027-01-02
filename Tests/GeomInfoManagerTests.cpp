@@ -34,6 +34,28 @@ bool Check(bool condition, const char *message)
     return true;
 }
 
+bool VerifyLayerMaterialSlots(qray::GeomInfoManager &mgr,
+                              uint32_t globalOffset,
+                              uint32_t localIndex)
+{
+    for (uint32_t slot = 0u; slot < qray::MAX_FRAMES_IN_FLIGHT; slot++)
+    {
+        const qray::ShGeometryInstance &g = mgr.GetStagingData(slot)[globalOffset + localIndex];
+        const bool layersOk =
+            g.materials0A == 11u && g.materials0B == 12u && g.materials0C == 13u &&
+            g.materials1A == 21u && g.materials1B == 22u &&
+            g.materials2A == 31u && g.materials2B == 32u;
+        const bool neighboursOk =
+            g.portalIndex == 0x12345678u && g.clusterOverride == 0x9ABCDEF0u;
+        if (!Check(layersOk, "all layer material slots written") ||
+            !Check(neighboursOk, "layer writes must preserve portalIndex and clusterOverride"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool TestMaterialWritesPreserveNeighboursAndSyncSlots()
 {
     using namespace qray;
@@ -67,34 +89,9 @@ bool TestMaterialWritesPreserveNeighboursAndSyncSlots()
     mgr.FlushStaticStagingForFrame(0u);
     mgr.FlushStaticStagingForFrame(1u);
 
-    for (uint32_t slot = 0u; slot < MAX_FRAMES_IN_FLIGHT; slot++)
+    if (!VerifyLayerMaterialSlots(mgr, globalOffset, localIndex))
     {
-        const ShGeometryInstance &g = mgr.GetStagingData(slot)[globalOffset + localIndex];
-        if (!Check(g.materials0A == 11u && g.materials0B == 12u && g.materials0C == 13u,
-                   "layer 0 materials written to slot"))
-        {
-            return false;
-        }
-        if (!Check(g.materials1A == 21u && g.materials1B == 22u,
-                   "layer 1 materials written to slot"))
-        {
-            return false;
-        }
-        if (!Check(g.materials2A == 31u && g.materials2B == 32u,
-                   "layer 2 materials written to slot"))
-        {
-            return false;
-        }
-        if (!Check(g.portalIndex == 0x12345678u,
-                   "layer 1 write must preserve portalIndex"))
-        {
-            return false;
-        }
-        if (!Check(g.clusterOverride == 0x9ABCDEF0u,
-                   "layer 2 write must preserve clusterOverride"))
-        {
-            return false;
-        }
+        return false;
     }
 
     StaticGeomMaterialPatch patch = {};
