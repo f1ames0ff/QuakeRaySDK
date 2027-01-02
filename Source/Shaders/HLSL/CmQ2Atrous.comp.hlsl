@@ -180,6 +180,29 @@ Q2SH q2LoadSH(Texture2D<float4> img_shY, Texture2D<float4> img_CoCg, int2 p)
     return r;
 }
 
+
+float q2ComputeSymmetricHfLumExp(
+    const float centerMean,
+    const float tapLum,
+    const float tapMean,
+    const float centerVar,
+    const float tapVar,
+    const float effHistBase,
+    const float shortHistFloorFrac)
+{
+    if (effHistBase <= 0.0)
+    {
+        return 0.0;
+    }
+    const float pairMean = max(max(centerMean, tapMean), tapLum);
+    const float pairVar = max(max(centerVar, tapVar), shortHistFloorFrac * pairMean * pairMean);
+    const float relVar = pairVar / max(pairMean * pairMean, 1e-4);
+    const float varRelax = 1.0 + 3.0 * smoothstep(0.015, 0.25, relVar);
+    const float sigmaPair = (effHistBase / varRelax) / (2.0 * pairVar);
+    const float distLum = abs(centerMean - tapLum);
+    return distLum * distLum * sigmaPair;
+}
+
 void
 filter_image(
     const int2 ipos,
@@ -256,8 +279,9 @@ filter_image(
 
     float fwidth_depth = framebufDepthGrad_Sampled.Load(int3( ipos, 0 )).r;
 
-    float lum_mean_hf = 0;
-    float sigma_l_hf = 0;
+    float lum_mean_hf = moments_center.x;
+    float eff_hist_hf_base = 0.0;
+    float short_hist_var_floor_hf = 0.0;
 
     float hist_len_hf = framebufQ2HistMomentsHF_Sampled.Load(int3( ipos, 0 )).b;
     float hist_len_spec = specActive ? max(framebufQ2FilteredSpec_Sampled.Load(int3( ipos, 0 )).a, 1.0) : 1.0;
@@ -354,13 +378,9 @@ filter_image(
         }
     }
 
-    if(Q2_FLT_ATROUS_LUM_HF != 0 && hist_len_hf > 1)
+    float lum_variance_hf = max(1e-8, sum_var_hf / max(sum_var_w, 1e-6));
+    if(Q2_FLT_ATROUS_LUM_HF != 0 && hist_len_hf > 1.0)
     {
-        lum_mean_hf = moments_center.x;
-        float lum_variance_hf = max(1e-8, sum_var_hf / max(sum_var_w, 1e-6));
-
-        // Short-history spatial variance floor prevents newly disoccluded noisy emissive regions
-        // from locking out filtering when temporal moments have not yet converged.
         if(q2AtrousIteration == 0u && hist_len_hf < 8.0)
         {
             const float sp_mean = spatial_s1 / max(spatial_w, 1e-6);
@@ -368,18 +388,9 @@ filter_image(
             const float short_hist_weight = lerp(1.0, 0.15, saturate((hist_len_hf - 1.0) / 7.0));
             lum_variance_hf = max(lum_variance_hf, sp_var * short_hist_weight);
         }
-
-        // Adapt luminance edge-stopping by history length and relative variance so noisy
-        // emissive penumbras blend smoothly while converged shadow edges stay crisp.
-        const float rel_var_hf = lum_variance_hf / max(lum_mean_hf * lum_mean_hf, 1e-4);
-        const float var_relax = 1.0 + 3.0 * smoothstep(0.015, 0.25, rel_var_hf);
-        const float eff_hist_hf = min(hist_len_hf, Q2_FLT_ATROUS_LUM_HF) / var_relax;
-        sigma_l_hf = eff_hist_hf / (2.0 * lum_variance_hf);
-    }
-    else
-    {
-        // No history: ignore luminance, perform a depth-normal-guided bilateral blur
-        sigma_l_hf = 0;
+        const float hist_ramp_hf = smoothstep(1.0, 6.0, hist_len_hf);
+        eff_hist_hf_base = min(hist_len_hf, Q2_FLT_ATROUS_LUM_HF) * hist_ramp_hf;
+        short_hist_var_floor_hf = (1.0 - hist_ramp_hf) * 0.5;
     }
 
     float inv_lum_scale_spec = 0.0;
@@ -643,8 +654,11 @@ filter_image(
 
                             const float3 c_hf = q2UnpackRGBE(s_atHf[pLds.y][pLds.x]);
                             const float l_hf = getLuminance(c_hf.rgb);
-                            const float dist_l_hf = abs(lum_mean_hf - l_hf);
-                            const float w_hf = w_hf_geom * exp(-(geomExpArg + dist_l_hf * dist_l_hf * sigma_l_hf));
+                            const float tap_var_hf = max(1e-8, tapMom.y * tapMom.y);
+                            const float hfLumExp = q2ComputeSymmetricHfLumExp(
+                                lum_mean_hf, l_hf, tapMom.x, lum_variance_hf, tap_var_hf,
+                                eff_hist_hf_base, short_hist_var_floor_hf);
+                            const float w_hf = w_hf_geom * exp(-(geomExpArg + hfLumExp));
 
                             const float d_mom_hf = tapMom.x - moments_center.x;
                             sum_color_hf     += c_hf.rgb * w_hf;
@@ -778,10 +792,15 @@ filter_image(
                         if (hf_valid && w_geom > 1e-5)
                         {
                             const float3 c_hf = q2UnpackRGBE(img_hf.Load(p_hf).r);
-                            const float4 c_mom_hf = (q2AtrousIteration != 3u) ? img_moments.Load(p_hf) : (float4)0.0;
+                            const float4 c_mom_hf = (q2AtrousIteration != 3u || eff_hist_hf_base > 0.0)
+                                ? img_moments.Load(p_hf)
+                                : (float4)0.0;
                             const float l_hf = getLuminance(c_hf.rgb);
-                            const float dist_l_hf = abs(lum_mean_hf - l_hf);
-                            const float w_hf = w_geom * exp(-dist_l_hf * dist_l_hf * sigma_l_hf);
+                            const float tap_var_hf = max(1e-8, c_mom_hf.y * c_mom_hf.y);
+                            const float hfLumExp = q2ComputeSymmetricHfLumExp(
+                                lum_mean_hf, l_hf, c_mom_hf.x, lum_variance_hf, tap_var_hf,
+                                eff_hist_hf_base, short_hist_var_floor_hf);
+                            const float w_hf = w_geom * exp(-hfLumExp);
 
                             sum_color_hf += c_hf.rgb * w_hf;
                             if (q2AtrousIteration != 3u)

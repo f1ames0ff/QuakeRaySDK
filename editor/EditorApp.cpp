@@ -2732,6 +2732,7 @@ void EditorApp::UnloadSceneResources()
     m_hoverGizmoPart = GizmoPart::None;
     m_hoverGizmoAxis = -1;
     m_selectedEffect = -1;
+    m_mutedHeatShimmerEffect = -1;
     m_hoverEffect = -1;
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
@@ -10367,7 +10368,7 @@ void SortBrowserFolders(std::vector<EditorApp::TextureBrowserFolder> &folders)
 }
 
 void DrawBrowserFolderNode(const std::vector<EditorApp::TextureBrowserFolder> &folders,
-                           int32_t index, int32_t &activeFolder, char (&search)[64])
+                           int32_t index, int32_t &activeFolder)
 {
     const EditorApp::TextureBrowserFolder &folder = folders[size_t(index)];
     ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth;
@@ -10394,7 +10395,6 @@ void DrawBrowserFolderNode(const std::vector<EditorApp::TextureBrowserFolder> &f
     if (ImGui::IsItemClicked())
     {
         activeFolder = index;
-        search[0] = '\0';
     }
 
     if (ImGui::IsItemHovered())
@@ -10406,7 +10406,7 @@ void DrawBrowserFolderNode(const std::vector<EditorApp::TextureBrowserFolder> &f
     {
         for (int32_t child : folder.children)
         {
-            DrawBrowserFolderNode(folders, child, activeFolder, search);
+            DrawBrowserFolderNode(folders, child, activeFolder);
         }
 
         ImGui::TreePop();
@@ -10414,7 +10414,7 @@ void DrawBrowserFolderNode(const std::vector<EditorApp::TextureBrowserFolder> &f
 }
 
 void DrawBrowserFolderPane(const std::vector<EditorApp::TextureBrowserFolder> &folders,
-                           float width, float height, int32_t &activeFolder, char (&search)[64])
+                           float width, float height, int32_t &activeFolder)
 {
     ImGui::BeginChild("##texture_folders", ImVec2(width, height), true);
     ImGui::TextDisabled("Folders");
@@ -10423,7 +10423,6 @@ void DrawBrowserFolderPane(const std::vector<EditorApp::TextureBrowserFolder> &f
     if (ImGui::Selectable("All textures", activeFolder < 0))
     {
         activeFolder = -1;
-        search[0] = '\0';
     }
 
     std::vector<int32_t> roots;
@@ -10442,7 +10441,7 @@ void DrawBrowserFolderPane(const std::vector<EditorApp::TextureBrowserFolder> &f
 
     for (int32_t root : roots)
     {
-        DrawBrowserFolderNode(folders, root, activeFolder, search);
+        DrawBrowserFolderNode(folders, root, activeFolder);
     }
 
     ImGui::EndChild();
@@ -10847,22 +10846,8 @@ void EditorApp::DrawTextureBrowser()
     if (ImGui::Begin("Texture Browser", &open,
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings))
     {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f), "TEXTURE BROWSER");
-        ImGui::SameLine();
         const std::string activeMod = ActiveModDisplayName(m_gamePath);
-        ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled("active mod: %s", activeMod.c_str());
-
-        const float closeWidth = EditorGuiFitButtonWidth("Close", 72.0f);
-        ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - closeWidth);
-
-        if (ImGui::Button("Close", ImVec2(closeWidth, 0.0f)))
-        {
-            action = 2;
-        }
-
-        ImGui::Separator();
 
         if (m_textureBrowserFocus)
         {
@@ -10907,7 +10892,7 @@ void EditorApp::DrawTextureBrowser()
         const float folderWidth = std::max(220.0f * scale, ImGui::GetContentRegionAvail().x * 0.30f);
 
         DrawBrowserFolderPane(m_textureBrowserFolders, folderWidth, contentHeight,
-                              m_textureBrowserFolder, m_textureBrowserSearch);
+                              m_textureBrowserFolder);
         ImGui::SameLine();
 
         const int32_t gridAction = DrawTextureBrowserGrid(visible, contentHeight);
@@ -11580,6 +11565,7 @@ void EditorApp::LoadLightsSession()
     }
 
     m_selectedEffect = -1;
+    m_mutedHeatShimmerEffect = -1;
     m_hoverEffect = -1;
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
@@ -12629,6 +12615,7 @@ void EditorApp::DiscardSession()
     m_hoverLight = -1;
     m_hoverCustomLight = -1;
     m_selectedEffect = -1;
+    m_mutedHeatShimmerEffect = -1;
     m_hoverEffect = -1;
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
@@ -12766,6 +12753,7 @@ void EditorApp::ResetSession()
     m_hoverLight = -1;
     m_hoverCustomLight = -1;
     m_selectedEffect = -1;
+    m_mutedHeatShimmerEffect = -1;
     m_hoverEffect = -1;
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;

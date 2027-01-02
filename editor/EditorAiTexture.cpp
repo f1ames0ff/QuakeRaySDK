@@ -5333,9 +5333,9 @@ const char *EditorAiMapKindSubdir(EditorAiMapKind kind)
     case EditorAiMapKind::Emissive:
         return "emissive_map";
     case EditorAiMapKind::Delight:
-        return "delit";
+        return "delit_map";
     case EditorAiMapKind::Upscale:
-        return "upscaled";
+        return "diffuse_map";
     }
     return "normal_map";
 }
@@ -5377,6 +5377,6 @@ std::string BuildGeneratedTextureRelativePath(const std::string &materialName, E
     {
         stem = "material";
     }
-    return std::string("textures/") + EditorAiMapKindSubdir(kind) + "/" + stem + "_" +
+    return std::string("textures/upscaled/") + EditorAiMapKindSubdir(kind) + "/" + stem + "_" +
            EditorAiMapKindId(kind) + ".tga";
 }
