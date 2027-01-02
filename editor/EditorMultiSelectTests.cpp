@@ -4147,12 +4147,18 @@ bool VerifyPerKindAiOutputPathsAndOverwrite()
     const std::string pDelit =
         BuildGeneratedTextureRelativePath("textures/base_wall/metal1", EditorAiMapKind::Delight);
     const bool pathsOk =
-        pNorm == "textures/normal_map/base_wall/metal1_normals.tga" &&
-        pHeight == "textures/height_map/base_wall/metal1_height.tga" &&
-        pGloss == "textures/gloss_map/base_wall/metal1_gloss.tga" &&
-        pEmiss == "textures/emissive_map/base_wall/metal1_emissive.tga" &&
-        pUp == "textures/upscaled/base_wall/metal1_upscaled.tga" &&
-        pDelit == "textures/delit/base_wall/metal1_delit.tga" &&
+        pNorm == "textures/upscaled/normal_map/base_wall/metal1_normals.tga" &&
+        pHeight == "textures/upscaled/height_map/base_wall/metal1_height.tga" &&
+        pGloss == "textures/upscaled/gloss_map/base_wall/metal1_gloss.tga" &&
+        pEmiss == "textures/upscaled/emissive_map/base_wall/metal1_emissive.tga" &&
+        pUp == "textures/upscaled/diffuse_map/base_wall/metal1_upscaled.tga" &&
+        pDelit == "textures/upscaled/delit_map/base_wall/metal1_delit.tga" &&
+        BuildGeneratedTextureRelativePath("models/weapons/pistol/pistol",
+                                          EditorAiMapKind::Upscale) ==
+            "textures/upscaled/diffuse_map/models/weapons/pistol/pistol_upscaled.tga" &&
+        BuildGeneratedTextureRelativePath("models/weapons/pistol/pistol",
+                                          EditorAiMapKind::Normals) ==
+            "textures/upscaled/normal_map/models/weapons/pistol/pistol_normals.tga" &&
         BuildGeneratedTextureRelativePath("textures/base_wall/metal1", EditorAiMapKind::Normals) ==
             pNorm;
 
@@ -5137,7 +5143,7 @@ bool TestRealPlksrUpscaleAdjustmentsAndLiveWorker()
             "4x-pbrify-rplksrd-v3-fp16.gguf" &&
         std::string(EditorAiMapKindId(EditorAiMapKind::Upscale)) == "upscaled" &&
         BuildGeneratedTextureRelativePath("textures/base_wall/brick1", EditorAiMapKind::Upscale) ==
-            "textures/upscaled/base_wall/brick1_upscaled.tga";
+            "textures/upscaled/diffuse_map/base_wall/brick1_upscaled.tga";
     if (!Check(idOk, "RealPLKSR backend/map kind identifiers mismatch"))
     {
         return false;

@@ -1827,33 +1827,44 @@ static void FillSunBounceCeilingAndGiGuiding(ShGlobalUniform *gu, const LightMan
     gu->sunBounce[2] = 0.0f;
     gu->sunBounce[3] = 0.0f;
 
-    if (gu->lightVolumeParams[0] > 0.0f && gu->finalGatherParams[0] != 0u)
+    if (gu->directionalLightExists != 0u &&
+        gu->lightVolumeParams[0] > 0.0f &&
+        gu->finalGatherParams[0] != 0u)
     {
         gu->sunBounce[3] = (gu->indirSecondBounce != 0u) ? 0.50f : 0.25f;
     }
 
-    if (gu->directionalLightExists == 0u || gu->sunBounce[1] <= 0.0f || lightMgr == nullptr)
-    {
-        return;
-    }
-
-    float sunCol[3] = {};
-    float sunDir[3] = {};
-    float sunRad = 0.0f;
-    if (!lightMgr->GetLastDirectionalLight(sunCol, sunDir, &sunRad))
-    {
-        return;
-    }
-
     const float sdrScale = (gu->sdrLightingParams[0] > 0.0f) ? gu->sdrLightingParams[0] : 1.0f;
-    const float sunLum =
-        std::max(0.0f, 0.2126f * sunCol[0] + 0.7152f * sunCol[1] + 0.0722f * sunCol[2]) * sdrScale * gu->sunBounce[1];
-    const float skyDefLum =
-        std::max(0.0f, 0.2126f * gu->skyColorDefault[0] + 0.7152f * gu->skyColorDefault[1] + 0.0722f * gu->skyColorDefault[2]);
-    const float skyMult = std::max(gu->skyColorMultiplier, 0.0f) * std::max(gu->skyLightMultiplier, 1.0f);
-    const float skyLum = std::min(std::max(skyDefLum, 0.35f) * skyMult, 64.0f);
-    constexpr float kInvPi = 0.318309886f;
-    gu->sunBounce[2] = std::clamp((sunLum + skyLum) * kInvPi * 1.35f, 0.0f, 256.0f);
+    float sunLum = 0.0f;
+    if (gu->directionalLightExists != 0u && gu->sunBounce[1] > 0.0f && lightMgr != nullptr)
+    {
+        float sunCol[3] = {};
+        float sunDir[3] = {};
+        float sunRad = 0.0f;
+        if (lightMgr->GetLastDirectionalLight(sunCol, sunDir, &sunRad))
+        {
+            sunLum =
+                std::max(0.0f, 0.2126f * sunCol[0] + 0.7152f * sunCol[1] + 0.0722f * sunCol[2]) *
+                sdrScale * gu->sunBounce[1];
+        }
+    }
+
+    float skyLum = 0.0f;
+    if (gu->skyColorMultiplier > 0.0f && gu->skyLightMultiplier > 0.0f)
+    {
+        const float skyDefLum =
+            std::max(0.0f, 0.2126f * gu->skyColorDefault[0] + 0.7152f * gu->skyColorDefault[1] +
+                               0.0722f * gu->skyColorDefault[2]);
+        const float baseSkyLum = (gu->skyType == SKY_TYPE_COLOR) ? skyDefLum : std::max(skyDefLum, 0.35f);
+        const float skyMult = std::max(gu->skyColorMultiplier, 0.0f) * std::max(gu->skyLightMultiplier, 0.0f);
+        skyLum = std::min(baseSkyLum * skyMult, 64.0f);
+    }
+
+    if (sunLum + skyLum > 0.0f)
+    {
+        constexpr float kInvPi = 0.318309886f;
+        gu->sunBounce[2] = std::clamp((sunLum + skyLum) * kInvPi * 1.35f, 0.0f, 256.0f);
+    }
 }
 
 static void FillUnderwaterMurkUniforms(ShGlobalUniform *gu,

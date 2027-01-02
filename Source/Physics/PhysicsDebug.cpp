@@ -273,6 +273,8 @@ uint32_t QR_PhysicsCore_CollectDebugColliders (const qr_physics_debug_query_t *q
 		ChunksInternal_CollectDebugColliders (mask, col);
 	if ((mask & (QR_PHYS_DEBUG_KINEMATIC_BRUSHES | QR_PHYS_DEBUG_GENERIC_BODIES)) != 0u)
 		WorldInternal_CollectDebugColliders (mask, col);
+	if ((mask & (QR_PHYS_DEBUG_RIGID_BODIES | QR_PHYS_DEBUG_KINEMATIC_ACTORS)) != 0u)
+		RigidBodiesInternal_CollectDebugColliders (mask, col);
 
 	if (query->out_total_colliders)
 		*query->out_total_colliders = col.total_colliders;

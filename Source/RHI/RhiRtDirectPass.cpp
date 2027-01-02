@@ -493,6 +493,12 @@ RhiRtDirectPass::~RhiRtDirectPass()
     lightVolumeTeleportAnchorValid = false;
     lightVolumeLocalClearPending = false;
     lightVolumeLocalUploadPending = false;
+    lightVolumeScreenStaleStreak = 0u;
+    lightVolumePostStaleRestoreRemaining = 0u;
+    lightVolumeRestoreCascades[0] = 0u;
+    lightVolumeRestoreCascades[1] = 1u;
+    std::fill_n(lightVolumeLastCameraPos, 3, 0.0f);
+    lightVolumeSchedulePending = false;
     hasStagedLocalLightVolumes = false;
     radianceCache = nullptr;
     radianceCacheActiveTags = nullptr;
@@ -1310,6 +1316,7 @@ bool RhiRtDirectPass::PrepareLightBuffersForFrameUnlocked(nvrhi::ICommandList *p
 
     if (lightSetPrepared[frameIndex] && lightSetPreparedFrame[frameIndex] == frameId)
     {
+        CommitLightVolumeFrameSchedule();
         if (lightVolumeLocalUploadPending && lightVolumeLocalBuf != nullptr && pCommandList != nullptr)
         {
             pCommandList->writeBuffer(
@@ -2544,6 +2551,7 @@ void RhiRtDirectPass::ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pComman
 
     ClearLocalLightVolumeProbes(pCommandList);
 
+    CommitLightVolumeFrameSchedule();
     if (lightVolumeLocalUploadPending && lightVolumeLocalBuf != nullptr)
     {
         pCommandList->writeBuffer(lightVolumeLocalBuf, &lightVolumeGpuLocalUpload[0][0],
@@ -2589,6 +2597,7 @@ uint32_t RhiRtDirectPass::SetDirtyDynamicAabbs(const rhi::RhiAccelStructs::Dirty
     }
 
     dirtyDynamicAabbCount = total;
+    CommitLightVolumeFrameSchedule();
     return dirtyDynamicAabbCount;
 }
 
@@ -2760,7 +2769,172 @@ void PopulateSelectorFromStaging(const QrLightVolumeLocal *authored, uint32_t co
     }
 }
 
+bool ComputeScreenStaleCascadePair(const float cameraPos[3],
+                                   const rhi::RhiAccelStructs::DirtyDynamicAabb *aabbs,
+                                   uint32_t count,
+                                   uint32_t &outPrimary,
+                                   uint32_t &outSecondary)
+{
+    bool found = false;
+    float bestDistSq = 1e30f;
+    float bestCenter[3] = {};
+    for (uint32_t i = 0u; i < count; i++)
+    {
+        if (!(aabbs[i].min[3] > 1.5f))
+        {
+            continue;
+        }
+        float center[3] = {
+            0.5f * (aabbs[i].min[0] + aabbs[i].max[0]),
+            0.5f * (aabbs[i].min[1] + aabbs[i].max[1]),
+            0.5f * (aabbs[i].min[2] + aabbs[i].max[2]),
+        };
+        float distSq = 0.0f;
+        if (cameraPos != nullptr)
+        {
+            const float dx = center[0] - cameraPos[0];
+            const float dy = center[1] - cameraPos[1];
+            const float dz = center[2] - cameraPos[2];
+            distSq = dx * dx + dy * dy + dz * dz;
+        }
+        if (!found || distSq < bestDistSq)
+        {
+            found = true;
+            bestDistSq = distSq;
+            std::copy_n(center, 3, bestCenter);
+        }
+    }
+    if (!found)
+    {
+        return false;
+    }
+    uint32_t c = 3u;
+    if (cameraPos != nullptr)
+    {
+        const float maxDelta = std::max({ std::fabs(bestCenter[0] - cameraPos[0]),
+                                          std::fabs(bestCenter[1] - cameraPos[1]),
+                                          std::fabs(bestCenter[2] - cameraPos[2]) });
+        for (uint32_t candidate = 0u; candidate < 4u; candidate++)
+        {
+            const float half = 8.0f * float(1u << candidate) + 1e-3f;
+            if (maxDelta <= half)
+            {
+                c = candidate;
+                break;
+            }
+        }
+    }
+    else
+    {
+        c = 0u;
+    }
+    outPrimary = c;
+    outSecondary = (c == 0u) ? 1u : (c - 1u);
+    return true;
+}
+
+bool LocalBoxOverlapsDirtyAabb(const LightVolume::LocalVolume &lv,
+                               const rhi::RhiAccelStructs::DirtyDynamicAabb &aabb)
+{
+    for (int k = 0; k < 3; k++)
+    {
+        const float lo = lv.origin[k] - lv.halfExtents[k];
+        const float hi = lv.origin[k] + lv.halfExtents[k];
+        if (hi < aabb.min[k] || lo > aabb.max[k])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+int32_t PickDirtyLocalSlot(uint32_t activeSpan,
+                           const int32_t *slotAuthored,
+                           const LightVolume &selector,
+                           const rhi::RhiAccelStructs::DirtyDynamicAabb *aabbs,
+                           uint32_t aabbCount,
+                           uint32_t &ioRoundRobin)
+{
+    uint32_t bestTier = 0u;
+    std::vector<uint32_t> candidates;
+    for (uint32_t s = 0u; s < activeSpan; s++)
+    {
+        if (slotAuthored[s] < 0)
+        {
+            continue;
+        }
+        const LightVolume::LocalVolume &lv = selector.GetLocalVolume(uint32_t(slotAuthored[s]));
+        uint32_t slotTier = 0u;
+        for (uint32_t i = 0u; i < aabbCount; i++)
+        {
+            const float mode = aabbs[i].min[3];
+            const uint32_t tier = (mode > 1.5f) ? 2u : ((mode > 0.5f) ? 1u : 0u);
+            if (tier > slotTier && LocalBoxOverlapsDirtyAabb(lv, aabbs[i]))
+            {
+                slotTier = tier;
+            }
+        }
+        if (slotTier == 0u)
+        {
+            continue;
+        }
+        if (slotTier > bestTier)
+        {
+            bestTier = slotTier;
+            candidates.clear();
+        }
+        if (slotTier == bestTier)
+        {
+            candidates.push_back(s);
+        }
+    }
+    if (candidates.empty())
+    {
+        return -1;
+    }
+    return int32_t(candidates[(ioRoundRobin++) % candidates.size()]);
+}
+
 } // namespace
+
+uint32_t RhiRtDirectPass::SelectNextLightVolumeCascade(const float cameraPosition[3])
+{
+    static constexpr uint32_t kCutCascades[6] = { 0u, 1u, 2u, 0u, 1u, 3u };
+    uint32_t primary = 0u;
+    uint32_t secondary = 1u;
+    if (ComputeScreenStaleCascadePair(cameraPosition, dirtyDynamicAabbs, dirtyDynamicAabbCount,
+                                      primary, secondary))
+    {
+        uint32_t cascade = primary;
+        if (lightVolumeScreenStaleStreak == 0u)
+        {
+            lightVolumeRestoreCascades[0] = primary;
+            lightVolumeRestoreCascades[1] = secondary;
+            lightVolumeScreenStaleStreak = 1u;
+        }
+        else
+        {
+            cascade = lightVolumeRestoreCascades[1];
+            lightVolumeScreenStaleStreak = 0u;
+        }
+        lightVolumePostStaleRestoreRemaining = 2u;
+        lightVolumeCascadeTick = (cascade + 1u) % LightVolume::kCascades;
+        return cascade;
+    }
+    lightVolumeScreenStaleStreak = 0u;
+    if (lightVolumePostStaleRestoreRemaining > 0u)
+    {
+        const uint32_t cascade = lightVolumeRestoreCascades[2u - lightVolumePostStaleRestoreRemaining];
+        lightVolumePostStaleRestoreRemaining--;
+        lightVolumeCascadeTick = (cascade + 1u) % LightVolume::kCascades;
+        return cascade;
+    }
+    if (lightVolumeCameraCutAge < 6u)
+    {
+        return kCutCascades[lightVolumeCameraCutAge];
+    }
+    return (lightVolumeCascadeTick++) % LightVolume::kCascades;
+}
 
 void RhiRtDirectPass::StreamAndScheduleLightVolumes(const float cameraPosition[3])
 {
@@ -2805,27 +2979,11 @@ void RhiRtDirectPass::StreamAndScheduleLightVolumes(const float cameraPosition[3
 
     lightVolumeActiveSlotSpan = activeSpan;
 
-    int32_t scheduledSlot = -1;
-    if (lightVolumeEnabled && activeSpan > 0u)
-    {
-        scheduledSlot = PickPriorityLocalSlot(cameraPosition, activeSpan, lightVolumeSlotAuthored,
-                                              lightVolumeSlotAge, selector, lightVolumeLocalRoundRobin);
-        if (scheduledSlot >= 0)
-        {
-            uint32_t &age = lightVolumeSlotAge[uint32_t(scheduledSlot)];
-            age = std::min<uint32_t>(age + 1u, 255u);
-        }
-    }
-
-    static constexpr uint32_t kCutCascades[6] = { 0u, 1u, 2u, 0u, 1u, 3u };
-    const uint32_t scheduledCascade = (lightVolumeCameraCutAge < 6u)
-        ? kCutCascades[lightVolumeCameraCutAge]
-        : ((lightVolumeCascadeTick++) % LightVolume::kCascades);
-
+    std::copy_n(cameraPosition, 3, lightVolumeLastCameraPos);
     std::fill_n(&lightVolumeGpuLocalUpload[0][0], (QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL * 2 + 1) * 4, 0.0f);
     lightVolumeGpuLocalUpload[0][0] = float(activeSpan);
-    lightVolumeGpuLocalUpload[0][1] = float(scheduledSlot + 1);
-    lightVolumeGpuLocalUpload[0][2] = float(scheduledCascade);
+    lightVolumeGpuLocalUpload[0][1] = 0.0f;
+    lightVolumeGpuLocalUpload[0][2] = 0.0f;
     lightVolumeGpuLocalUpload[0][3] = float(lightVolumeCameraCutAge);
 
     for (uint32_t slot = 0u; slot < activeSpan; slot++)
@@ -2847,6 +3005,43 @@ void RhiRtDirectPass::StreamAndScheduleLightVolumes(const float cameraPosition[3
         row1[3] = float(state.tagSalt);
     }
 
+    lightVolumeSchedulePending = true;
+    lightVolumeLocalUploadPending = true;
+}
+
+void RhiRtDirectPass::CommitLightVolumeFrameSchedule()
+{
+    if (!lightVolumeSchedulePending)
+    {
+        return;
+    }
+    lightVolumeSchedulePending = false;
+
+    int32_t scheduledSlot = -1;
+    if (lightVolumeEnabled && lightVolumeActiveSlotSpan > 0u)
+    {
+        LightVolume selector(false);
+        PopulateSelectorFromStaging(lightVolumeAuthoredStaging, lightVolumeLocalCount, selector);
+        scheduledSlot = PickDirtyLocalSlot(lightVolumeActiveSlotSpan, lightVolumeSlotAuthored, selector,
+                                           dirtyDynamicAabbs, dirtyDynamicAabbCount,
+                                           lightVolumeLocalRoundRobin);
+        if (scheduledSlot < 0)
+        {
+            scheduledSlot = PickPriorityLocalSlot(lightVolumeLastCameraPos, lightVolumeActiveSlotSpan,
+                                                  lightVolumeSlotAuthored, lightVolumeSlotAge,
+                                                  selector, lightVolumeLocalRoundRobin);
+        }
+        if (scheduledSlot >= 0)
+        {
+            uint32_t &age = lightVolumeSlotAge[uint32_t(scheduledSlot)];
+            age = std::min<uint32_t>(age + 1u, 255u);
+            lightVolumeGpuLocalUpload[1u + uint32_t(scheduledSlot) * 2u][3] = float(age);
+        }
+    }
+
+    const uint32_t scheduledCascade = SelectNextLightVolumeCascade(lightVolumeLastCameraPos);
+    lightVolumeGpuLocalUpload[0][1] = float(scheduledSlot + 1);
+    lightVolumeGpuLocalUpload[0][2] = float(scheduledCascade);
     lightVolumeLocalUploadPending = true;
 }
 
@@ -3084,6 +3279,7 @@ bool RhiRtDirectPass::DispatchLightVolumeTrace(nvrhi::ICommandList *pCommandList
 
     subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_LV_TRACE);
 
+    CommitLightVolumeFrameSchedule();
     if (lightVolumeLocalUploadPending && lightVolumeLocalBuf != nullptr)
     {
         pCommandList->writeBuffer(

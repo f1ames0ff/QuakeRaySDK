@@ -147,6 +147,68 @@ bool distProjectWorldToUv(const float3 worldPos, out float2 outUv, out float out
     return all(isfinite(outUv));
 }
 
+bool distIntersectFiniteCylinder(const float3 rayOrigin,
+                                 const float3 rayDir,
+                                 const float3 basePos,
+                                 const float3 axisDir,
+                                 const float radius,
+                                 const float height,
+                                 out float outEnter,
+                                 out float outExit)
+{
+    const float3 oc = rayOrigin - basePos;
+    const float ocAxial = dot(oc, axisDir);
+    const float dAxial = dot(rayDir, axisDir);
+    const float3 ocPerp = oc - axisDir * ocAxial;
+    const float3 dPerp = rayDir - axisDir * dAxial;
+
+    const float qa = dot(dPerp, dPerp);
+    const float qb = dot(ocPerp, dPerp);
+    const float qc = dot(ocPerp, ocPerp) - radius * radius;
+
+    float tSide0 = -1e20;
+    float tSide1 = 1e20;
+    if (qa > 1e-8)
+    {
+        const float disc = qb * qb - qa * qc;
+        if (disc <= 0.0)
+        {
+            outEnter = 0.0;
+            outExit = 0.0;
+            return false;
+        }
+        const float root = sqrt(disc);
+        tSide0 = (-qb - root) / qa;
+        tSide1 = (-qb + root) / qa;
+    }
+    else if (qc >= 0.0)
+    {
+        outEnter = 0.0;
+        outExit = 0.0;
+        return false;
+    }
+
+    float tCap0 = -1e20;
+    float tCap1 = 1e20;
+    if (abs(dAxial) > 1e-8)
+    {
+        const float t0 = -ocAxial / dAxial;
+        const float t1 = (height - ocAxial) / dAxial;
+        tCap0 = min(t0, t1);
+        tCap1 = max(t0, t1);
+    }
+    else if (ocAxial < 0.0 || ocAxial > height)
+    {
+        outEnter = 0.0;
+        outExit = 0.0;
+        return false;
+    }
+
+    outEnter = max(tSide0, tCap0);
+    outExit = min(tSide1, tCap1);
+    return outExit > max(outEnter, 0.02);
+}
+
 void distEvalHeatHaze(const ShDistortionPrimitive p,
                       const float3 rayOrigin,
                       const float3 rayDir,
@@ -162,44 +224,38 @@ void distEvalHeatHaze(const ShDistortionPrimitive p,
     const float radius = max(p.posRadius.w, 1e-3);
     const float height = max(p.axisHeight.w, 0.0);
     const float3 A = p.posRadius.xyz;
-    const float3 ab = upAxis * height;
-    const float abLenSq = dot(ab, ab);
-    const float3 ao = rayOrigin - A;
 
-    float s = 0.0;
-    float t = 0.0;
-    if (abLenSq > 1e-8)
+    float tCylEnter = 0.0;
+    float tCylExit = 0.0;
+    if (height > 1e-3)
     {
-        const float b = dot(rayDir, ab);
-        const float d = dot(rayDir, ao);
-        const float e = dot(ab, ao);
-        const float denom = max(abLenSq - b * b, 0.0);
-        s = denom > 1e-6 ? clamp((e - b * d) / denom, 0.0, 1.0) : clamp(e / abLenSq, 0.0, 1.0);
-        t = max(b * s - d, 0.0);
-        s = clamp((b * t + e) / abLenSq, 0.0, 1.0);
-        t = max(b * s - d, 0.0);
+        if (!distIntersectFiniteCylinder(rayOrigin, rayDir, A, upAxis, radius, height,
+                                         tCylEnter, tCylExit))
+        {
+            return;
+        }
     }
     else
     {
-        t = max(-dot(rayDir, ao), 0.0);
+        const float3 oc = rayOrigin - A;
+        const float b = dot(oc, rayDir);
+        const float c = dot(oc, oc) - radius * radius;
+        const float disc = b * b - c;
+        if (disc <= 0.0)
+        {
+            return;
+        }
+        const float root = sqrt(disc);
+        tCylEnter = -b - root;
+        tCylExit = -b + root;
+        if (tCylExit <= 0.02)
+        {
+            return;
+        }
     }
 
-    const float3 plumeAxisPt = A + ab * s;
-    const float3 rayPt = rayOrigin + rayDir * t;
-    const float radialDist = length(rayPt - plumeAxisPt);
-    if (radialDist >= radius)
-    {
-        return;
-    }
-
-    const float halfChord = sqrt(max(radius * radius - radialDist * radialDist, 0.0));
-    if (t + halfChord <= 0.02)
-    {
-        return;
-    }
-
-    const float tEnter = max(t - halfChord, 0.0);
-    const float tExit = min(t + halfChord, sceneDepth);
+    const float tEnter = max(tCylEnter, 0.0);
+    const float tExit = min(tCylExit, sceneDepth);
     if (tExit <= tEnter + 1e-4)
     {
         return;
@@ -207,7 +263,7 @@ void distEvalHeatHaze(const ShDistortionPrimitive p,
 
     const float3 camRight = distSafeNormalize(getColumn(globalUniform.invView, 0).xyz, float3(1.0, 0.0, 0.0));
     const float3 camUp = distSafeNormalize(getColumn(globalUniform.invView, 1).xyz, float3(0.0, 1.0, 0.0));
-    const uint stepCount = (quality >= 2u) ? 3u : 2u;
+    const uint stepCount = (quality >= 2u) ? 4u : 3u;
     const float freq = max(p.params0.y, 0.1) * 1.45;
     const float speed = p.params0.z;
     const float3 seedOffset = float3(p.params1.w * 13.7, p.params1.w * 7.3, p.params1.w * 5.1);
@@ -224,9 +280,10 @@ void distEvalHeatHaze(const ShDistortionPrimitive p,
         const float fracStep = (float(k) + 0.5) / float(stepCount);
         const float tStep = lerp(tEnter, tExit, fracStep);
         const float3 samplePos = rayOrigin + rayDir * tStep;
-        const float sStep = abLenSq > 1e-8 ? clamp(dot(samplePos - A, ab) / abLenSq, 0.0, 1.0) : 0.0;
-        const float3 axisPt = A + ab * sStep;
-        const float rStep = length(samplePos - axisPt);
+        const float3 rel = samplePos - A;
+        const float axialPos = dot(rel, upAxis);
+        const float sStep = height > 1e-3 ? saturate(axialPos / height) : 0.0;
+        const float rStep = height > 1e-3 ? length(rel - upAxis * axialPos) : length(rel);
         const float rNorm = saturate(rStep / radius);
         const float radialEnv = pow(saturate(1.0 - rNorm * rNorm), 1.75);
         const float vertEnv = height > 1e-3 ? (smoothstep(0.0, 0.12, sStep) * (1.0 - smoothstep(0.48, 1.0, sStep))) : 1.0;

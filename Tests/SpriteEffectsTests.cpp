@@ -801,6 +801,79 @@ void TestWaterBubblePresetAndYaml()
           "WaterBubbles YAML round-trip preserves render_mode: bubble");
 }
 
+void TestSpriteEmitterHeatShimmerAxisAndAutoHeight()
+{
+    LevelEffect se = MakeDefaultSpriteEmitter(PresetId::SmokePlume);
+    se.origin[0] = 40.0f;
+    se.origin[1] = 80.0f;
+    se.origin[2] = 120.0f;
+    se.direction[0] = 1.0f;
+    se.direction[1] = 0.0f;
+    se.direction[2] = 1.0f;
+    se.heatHaze = true;
+    se.radius = 0.6f;
+    se.height = 2.4f;
+    se.strength = 0.7f;
+
+    const float invSqrt2 = 0.70710678f;
+    const QrDistortionPrimitive manual = MakeDistortionPrimitiveMeters(se, 1u);
+    Check(manual.type == QR_DISTORTION_TYPE_HEAT_HAZE &&
+              std::fabs(manual.position.data[0] - 1.0f) < 1e-4f &&
+              std::fabs(manual.position.data[1] - 2.0f) < 1e-4f &&
+              std::fabs(manual.position.data[2] - 3.0f) < 1e-4f,
+          "Heat Shimmer cylinder base anchors at emitter origin in meters");
+    Check(std::fabs(manual.axis.data[0] - invSqrt2) < 1e-4f &&
+              std::fabs(manual.axis.data[1]) < 1e-4f &&
+              std::fabs(manual.axis.data[2] - invSqrt2) < 1e-4f,
+          "Heat Shimmer cylinder axis aligns with 45-degree emitter direction");
+    Check(std::fabs(manual.height - 2.4f) < 1e-4f,
+          "Heat Shimmer uses explicit manual height when > 0");
+
+    se.height = 0.0f;
+    const float autoSmokeH = EstimateLevelEffectAxisLengthMeters(se);
+    const QrDistortionPrimitive autoPrim = MakeDistortionPrimitiveMeters(se, 2u);
+    Check(std::fabs(autoPrim.height - autoSmokeH) < 1e-4f && autoSmokeH > 0.25f,
+          "Heat Shimmer auto height matches estimated smoke reach when height == 0");
+
+    LevelEffect faster = se;
+    faster.smoke.speedMin *= 2.0f;
+    faster.smoke.speedMax *= 2.0f;
+    faster.smoke.lifetimeMin *= 1.5f;
+    faster.smoke.lifetimeMax *= 1.5f;
+    Check(EstimateLevelEffectAxisLengthMeters(faster) > autoSmokeH,
+          "Heat Shimmer auto height grows when smoke speed and lifetime increase");
+
+    LevelEffect gpuOnly = MakeDefaultSpriteEmitter(PresetId::SparksShower);
+    gpuOnly.direction[0] = 1.0f;
+    gpuOnly.direction[1] = 0.0f;
+    gpuOnly.direction[2] = 0.0f;
+    gpuOnly.height = 0.0f;
+    const float gpuAutoH = EstimateLevelEffectAxisLengthMeters(gpuOnly);
+    Check(gpuAutoH > 0.25f && gpuAutoH <= 12.0f,
+          "Heat Shimmer auto height falls back to enabled GPU layer reach");
+
+    LevelEffect emptyDir = gpuOnly;
+    emptyDir.smoke.enabled = false;
+    emptyDir.gpu.enabled = false;
+    emptyDir.extraGpuLayers.clear();
+    Check(std::fabs(EstimateLevelEffectAxisLengthMeters(emptyDir) - 2.0f) < 1e-4f,
+          "Heat Shimmer auto height falls back to 2.0 m when no active particle layer exists");
+
+    std::vector<LevelEffect> parsed;
+    const std::string yaml = "start:\n  effects:\n" + RenderLevelEffectEntry(se, {}, 2u);
+    Check(ParseLevelEffectsYaml(yaml, "start", parsed) && parsed.size() == 1u &&
+              std::fabs(parsed[0].height) < 1e-4f,
+          "YAML round-trip preserves height: 0 (auto) for SpriteEmitter Heat Shimmer");
+
+    LevelEffect peer = se;
+    peer.height = 3.5f;
+    LevelEffect before = se;
+    before.height = 1.25f;
+    ApplyLevelEffectDelta(peer, ComputeLevelEffectDelta(before, se));
+    Check(std::fabs(peer.height) < 1e-4f,
+          "group edit delta propagates height: 0 (auto) to peers");
+}
+
 } // namespace
 
 int main()
@@ -811,6 +884,7 @@ int main()
     TestMultiLayerYamlRoundTrip();
     TestSourceActivationSync();
     TestWaterBubblePresetAndYaml();
+    TestSpriteEmitterHeatShimmerAxisAndAutoHeight();
     TestRulesAndOverrides();
     TestPuffStreamNozzle();
     TestIdReuse();

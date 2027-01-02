@@ -460,6 +460,331 @@ void TestExternalJobSystemInlineFallback ()
 
 } // namespace
 
+void TestRigidBodiesBoxAndHullDropSleep ()
+{
+	QR_PhysicsCore_Init ();
+	BuildTestWorldFloor ();
+
+	qr_rigid_body_desc_t box {};
+	box.user_tag = 10;
+	box.shape_type = QR_RIGID_SHAPE_BOX;
+	box.pos_qu[0] = -80.0f;
+	box.pos_qu[2] = 64.0f;
+	box.quat_xyzw[3] = 1.0f;
+	box.half_extents_qu[0] = 12.0f;
+	box.half_extents_qu[1] = 12.0f;
+	box.half_extents_qu[2] = 12.0f;
+	box.mass_kg = 20.0f;
+	box.friction = 0.7f;
+	box.restitution = 0.05f;
+	box.linear_damping = 0.05f;
+	box.angular_damping = 0.1f;
+	box.gravity_factor = 1.0f;
+	const uint32_t box_h = QR_PhysicsCore_CreateRigidBody (&box);
+
+	const float hull_pts[24] = {
+		-10, -10, -10, 10, -10, -10, 10, 10, -10, -10, 10, -10,
+		-10, -10,  10, 10, -10,  10, 10, 10,  10, -10, 10,  10,
+	};
+	qr_rigid_body_desc_t hull = box;
+	hull.user_tag = 11;
+	hull.shape_type = QR_RIGID_SHAPE_CONVEX_HULL;
+	hull.pos_qu[0] = 80.0f;
+	hull.hull_points_local_qu = hull_pts;
+	hull.num_hull_points = 8u;
+	const uint32_t hull_h = QR_PhysicsCore_CreateRigidBody (&hull);
+	Check (box_h != 0u && hull_h != 0u, "CreateRigidBody BOX and CONVEX_HULL succeed");
+
+	for (int f = 0; f < 180; f++)
+		QR_PhysicsCore_StepFixed (1.0f / 60.0f);
+
+	qr_rigid_body_state_t bs {};
+	qr_rigid_body_state_t hs {};
+	Check (QR_PhysicsCore_GetRigidBodyState (box_h, &bs) != 0 && QR_PhysicsCore_GetRigidBodyState (hull_h, &hs) != 0,
+	       "GetRigidBodyState succeeds for box and hull");
+	Check (bs.pos_qu[2] >= 11.0f && bs.pos_qu[2] <= 13.0f && bs.is_active == 0 && bs.has_ground_contact == 1,
+	       "BOX drops onto floor, reports ground contact, and sleeps");
+	Check (hs.pos_qu[2] >= 9.0f && hs.pos_qu[2] <= 11.0f && hs.is_active == 0 && hs.has_ground_contact == 1,
+	       "CONVEX_HULL drops onto floor, reports ground contact, and sleeps");
+
+	qr_physics_stats_t stats {};
+	QR_PhysicsCore_GetStats (&stats);
+	Check (stats.active_rigid_bodies == 2u && stats.sleeping_rigid_bodies == 2u, "Stats count sleeping rigid bodies");
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+}
+
+void TestRigidBodyCylinderRoll ()
+{
+	QR_PhysicsCore_Init ();
+	BuildTestWorldFloor ();
+
+	qr_rigid_body_desc_t cyl {};
+	cyl.user_tag = 20;
+	cyl.shape_type = QR_RIGID_SHAPE_CYLINDER;
+	cyl.pos_qu[2] = 20.0f;
+	cyl.quat_xyzw[3] = 1.0f;
+	cyl.radius_qu = 12.0f;
+	cyl.half_height_qu = 20.0f;
+	cyl.cylinder_axis = 2;
+	cyl.half_extents_qu[0] = 12.0f;
+	cyl.half_extents_qu[1] = 12.0f;
+	cyl.half_extents_qu[2] = 20.0f;
+	cyl.mass_kg = 25.0f;
+	cyl.friction = 0.65f;
+	cyl.restitution = 0.1f;
+	cyl.linear_damping = 0.04f;
+	cyl.angular_damping = 0.08f;
+	cyl.gravity_factor = 1.0f;
+	const uint32_t h = QR_PhysicsCore_CreateRigidBody (&cyl);
+	Check (h != 0u, "CreateRigidBody CYLINDER succeeds");
+
+	for (int f = 0; f < 60; f++)
+		QR_PhysicsCore_StepFixed (1.0f / 60.0f);
+
+	const float imp[3] = {180.0f, 0.0f, 0.0f};
+	const float pt[3] = {0.0f, 0.0f, 36.0f};
+	QR_PhysicsCore_ApplyRigidBodyImpulse (h, imp, pt);
+
+	for (int f = 0; f < 120; f++)
+		QR_PhysicsCore_StepFixed (1.0f / 60.0f);
+
+	qr_rigid_body_state_t s {};
+	QR_PhysicsCore_GetRigidBodyState (h, &s);
+	const bool tilted = std::fabs (s.quat_xyzw[0]) + std::fabs (s.quat_xyzw[1]) > 0.25f;
+	Check (s.pos_qu[0] > 40.0f && tilted, "Vertical Z-axis CYLINDER tips and rolls under lateral off-center impulse");
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+}
+
+void TestRigidBodyStackWakeAndMotionSwitch ()
+{
+	QR_PhysicsCore_Init ();
+	BuildTestWorldFloor ();
+
+	qr_rigid_body_desc_t d {};
+	d.shape_type = QR_RIGID_SHAPE_BOX;
+	d.quat_xyzw[3] = 1.0f;
+	d.half_extents_qu[0] = 12.0f;
+	d.half_extents_qu[1] = 12.0f;
+	d.half_extents_qu[2] = 12.0f;
+	d.mass_kg = 20.0f;
+	d.friction = 0.7f;
+	d.gravity_factor = 1.0f;
+
+	d.user_tag = 30;
+	d.pos_qu[2] = 12.0f;
+	const uint32_t bot = QR_PhysicsCore_CreateRigidBody (&d);
+	d.user_tag = 31;
+	d.pos_qu[2] = 36.0f;
+	const uint32_t top = QR_PhysicsCore_CreateRigidBody (&d);
+
+	for (int f = 0; f < 180; f++)
+		QR_PhysicsCore_StepFixed (1.0f / 60.0f);
+
+	qr_rigid_body_state_t top_s {};
+	QR_PhysicsCore_GetRigidBodyState (top, &top_s);
+	Check (top_s.is_active == 0 && top_s.pos_qu[2] > 34.0f, "Upper stacked box sleeps cleanly atop lower box");
+
+	QR_PhysicsCore_DestroyRigidBody (bot);
+	for (int f = 0; f < 90; f++)
+		QR_PhysicsCore_StepFixed (1.0f / 60.0f);
+	QR_PhysicsCore_GetRigidBodyState (top, &top_s);
+	Check (top_s.pos_qu[2] < 14.0f, "Destroying lower box wakes upper sleeping box so it falls");
+
+	QR_PhysicsCore_SetRigidBodyMotion (top, 1);
+	const float target_pos[3] = {100.0f, 0.0f, 64.0f};
+	const float id_q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+	for (int f = 0; f < 30; f++)
+	{
+		QR_PhysicsCore_MoveRigidBodyKinematic (top, target_pos, id_q, 1.0f / 60.0f);
+		QR_PhysicsCore_StepFixed (1.0f / 60.0f);
+	}
+	QR_PhysicsCore_GetRigidBodyState (top, &top_s);
+	Check (top_s.is_kinematic == 1 && top_s.pos_qu[2] > 60.0f, "KINEMATIC switch moves body cleanly");
+
+	QR_PhysicsCore_SetRigidBodyMotion (top, 0);
+	for (int f = 0; f < 90; f++)
+		QR_PhysicsCore_StepFixed (1.0f / 60.0f);
+	QR_PhysicsCore_GetRigidBodyState (top, &top_s);
+	Check (top_s.is_kinematic == 0 && top_s.pos_qu[2] < 14.0f, "Switching back to DYNAMIC lets body fall");
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+}
+
+void TestRigidBodyContactQueueAndActors ()
+{
+	QR_PhysicsCore_Init ();
+	BuildTestWorldFloor ();
+
+	qr_rigid_body_desc_t d {};
+	d.user_tag = 40;
+	d.shape_type = QR_RIGID_SHAPE_BOX;
+	d.pos_qu[2] = 120.0f;
+	d.quat_xyzw[3] = 1.0f;
+	d.half_extents_qu[0] = 12.0f;
+	d.half_extents_qu[1] = 12.0f;
+	d.half_extents_qu[2] = 12.0f;
+	d.mass_kg = 20.0f;
+	d.friction = 0.6f;
+	d.gravity_factor = 1.0f;
+	d.lin_vel_qu[2] = -200.0f;
+	const uint32_t drop_h = QR_PhysicsCore_CreateRigidBody (&d);
+
+	bool saw_impact = false;
+	for (int f = 0; f < 120; f++)
+	{
+		QR_PhysicsCore_StepFixed (1.0f / 60.0f);
+		qr_rigid_body_contact_t c {};
+		while (QR_PhysicsCore_PopRigidBodyContact (&c) != 0)
+		{
+			if (c.handle == drop_h && c.user_tag == 40 && c.other_user_tag == -1 && c.closing_speed_qu >= 35.0f &&
+			    c.normal_into_body[2] > 0.7f)
+			{
+				saw_impact = true;
+			}
+		}
+	}
+	Check (saw_impact, "PopRigidBodyContact reports high-speed floor impact with valid normal and world tag");
+
+	// Monster actor knocks rigid body sideways.
+	qr_rigid_body_desc_t crate = d;
+	crate.user_tag = 41;
+	crate.pos_qu[0] = 40.0f;
+	crate.pos_qu[1] = 128.0f;
+	crate.pos_qu[2] = 12.0f;
+	crate.lin_vel_qu[2] = 0.0f;
+	const uint32_t crate_h = QR_PhysicsCore_CreateRigidBody (&crate);
+
+	// Crate under player feet must not be pushed down/rejected by player actor OnContactValidate.
+	qr_rigid_body_desc_t step_crate = crate;
+	step_crate.user_tag = 42;
+	step_crate.pos_qu[0] = -128.0f;
+	step_crate.pos_qu[1] = -128.0f;
+	step_crate.pos_qu[2] = 12.0f;
+	const uint32_t step_h = QR_PhysicsCore_CreateRigidBody (&step_crate);
+
+	qr_kinematic_actor_sync_t actors[2] {};
+	actors[0].actor_key = 1ull;
+	actors[0].user_tag = 100;
+	actors[0].is_player = 0;
+	actors[0].center_qu[0] = 0.0f;
+	actors[0].center_qu[1] = 128.0f;
+	actors[0].center_qu[2] = 36.0f;
+	actors[0].half_extents_qu[0] = 16.0f;
+	actors[0].half_extents_qu[1] = 16.0f;
+	actors[0].half_extents_qu[2] = 36.0f;
+
+	actors[1].actor_key = 2ull;
+	actors[1].user_tag = 0;
+	actors[1].is_player = 1;
+	actors[1].center_qu[0] = -128.0f;
+	actors[1].center_qu[1] = -128.0f;
+	actors[1].center_qu[2] = 58.0f;
+	actors[1].half_extents_qu[0] = 16.0f;
+	actors[1].half_extents_qu[1] = 16.0f;
+	actors[1].half_extents_qu[2] = 36.0f;
+
+	for (int f = 0; f < 60; f++)
+	{
+		actors[0].center_qu[0] += 1.5f;
+		actors[1].center_qu[0] += 0.5f;
+		actors[1].center_qu[2] = 56.0f;
+		QR_PhysicsCore_SyncKinematicActors (actors, 2u, 1.0f / 60.0f);
+		QR_PhysicsCore_StepFixed (1.0f / 60.0f);
+	}
+
+	qr_rigid_body_state_t cs {};
+	qr_rigid_body_state_t ss {};
+	QR_PhysicsCore_GetRigidBodyState (crate_h, &cs);
+	QR_PhysicsCore_GetRigidBodyState (step_h, &ss);
+	Check (cs.pos_qu[0] > 75.0f, "Monster KINEMATIC_ACTOR pushes RIGID_BODY");
+	Check (std::fabs (ss.pos_qu[0] + 128.0f) < 1.0f, "Player KINEMATIC_ACTOR standing atop RIGID_BODY is ignored");
+
+	// Also verify kinematic door pushes RIGID_BODY.
+	std::vector<float>    dv;
+	std::vector<uint32_t> di;
+	BuildBoxMesh (8.0f, 32.0f, 32.0f, dv, di);
+	qr_kinematic_sync_t door {};
+	door.brush_key = 500ull;
+	door.mesh = {dv.data (), static_cast<uint32_t> (dv.size () / 3u), di.data (), static_cast<uint32_t> (di.size ())};
+	door.origin_qu[0] = 200.0f;
+	door.origin_qu[1] = -128.0f;
+	door.origin_qu[2] = 32.0f;
+	qr_rigid_body_desc_t door_crate = crate;
+	door_crate.user_tag = 43;
+	door_crate.pos_qu[0] = 228.0f;
+	door_crate.pos_qu[1] = -128.0f;
+	door_crate.pos_qu[2] = 12.0f;
+	const uint32_t door_h = QR_PhysicsCore_CreateRigidBody (&door_crate);
+	for (int f = 0; f < 60; f++)
+	{
+		door.origin_qu[0] += 1.2f;
+		QR_PhysicsCore_SyncKinematicBrushes (&door, 1u, 1.0f / 60.0f);
+		QR_PhysicsCore_StepFixed (1.0f / 60.0f);
+	}
+	qr_rigid_body_state_t ds {};
+	QR_PhysicsCore_GetRigidBodyState (door_h, &ds);
+	Check (ds.pos_qu[0] > 260.0f, "Kinematic door pushes RIGID_BODY");
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+}
+
+void TestRigidBodyZeroGravityAndFlatShard ()
+{
+	QR_PhysicsCore_Init ();
+	BuildTestWorldFloor ();
+
+	qr_rigid_body_desc_t float_b {};
+	float_b.user_tag = 50;
+	float_b.shape_type = QR_RIGID_SHAPE_BOX;
+	float_b.pos_qu[2] = 100.0f;
+	float_b.quat_xyzw[3] = 1.0f;
+	float_b.half_extents_qu[0] = 8.0f;
+	float_b.half_extents_qu[1] = 8.0f;
+	float_b.half_extents_qu[2] = 8.0f;
+	float_b.mass_kg = 10.0f;
+	float_b.gravity_factor = 0.0f;
+	const uint32_t fh = QR_PhysicsCore_CreateRigidBody (&float_b);
+
+	const float flat_quad[12] = {-12, -12, 0, 12, -12, 0, 12, 12, 0, -12, 12, 0};
+	qr_rigid_body_desc_t shard {};
+	shard.user_tag = 51;
+	shard.shape_type = QR_RIGID_SHAPE_CONVEX_HULL;
+	shard.flags = QR_RIGID_FLAG_DEBRIS;
+	shard.pos_qu[0] = 80.0f;
+	shard.pos_qu[2] = 48.0f;
+	shard.quat_xyzw[3] = 1.0f;
+	shard.hull_points_local_qu = flat_quad;
+	shard.num_hull_points = 4u;
+	shard.half_extents_qu[0] = 12.0f;
+	shard.half_extents_qu[1] = 12.0f;
+	shard.half_extents_qu[2] = 1.0f;
+	shard.mass_kg = 1.5f;
+	shard.gravity_factor = 1.0f;
+	const uint32_t sh = QR_PhysicsCore_CreateRigidBody (&shard);
+	Check (fh != 0u && sh != 0u, "Zero-gravity box and flat 2D shard create cleanly");
+
+	for (int f = 0; f < 120; f++)
+		QR_PhysicsCore_StepFixed (1.0f / 60.0f);
+
+	qr_rigid_body_state_t fs {};
+	qr_rigid_body_state_t ss {};
+	QR_PhysicsCore_GetRigidBodyState (fh, &fs);
+	QR_PhysicsCore_GetRigidBodyState (sh, &ss);
+	Check (std::fabs (fs.pos_qu[2] - 100.0f) < 0.25f, "gravity_factor=0 keeps body floating");
+	if (!(ss.pos_qu[2] >= 0.0f && ss.pos_qu[2] < 5.0f))
+		std::cerr << "  flat shard pos=(" << ss.pos_qu[0] << "," << ss.pos_qu[1] << "," << ss.pos_qu[2] << ") active=" << ss.is_active << "\n";
+	Check (ss.pos_qu[2] >= 0.0f && ss.pos_qu[2] < 5.0f, "Extruded flat 2D polygon shard lands cleanly on floor");
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+}
+
 int main ()
 {
 	TestBuildChunkDebugColliderBeforeAndAfterInit ();
@@ -475,6 +800,11 @@ int main ()
 	TestCollectDebugCollidersBrushesAndTestBoxes ();
 	TestExternalJobSystemWorkers ();
 	TestExternalJobSystemInlineFallback ();
+	TestRigidBodiesBoxAndHullDropSleep ();
+	TestRigidBodyCylinderRoll ();
+	TestRigidBodyStackWakeAndMotionSwitch ();
+	TestRigidBodyContactQueueAndActors ();
+	TestRigidBodyZeroGravityAndFlatShard ();
 
 	if (g_failures > 0)
 	{

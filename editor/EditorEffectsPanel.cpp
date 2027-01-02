@@ -225,26 +225,51 @@ void DrawWireHeatBox(ImDrawList *draw, const EditorCameraBasis &cam, const Edito
     DrawClippedSeg(draw, cam, stemHi, armR, color, thickness);
 }
 
-void DrawWireHeatCylinder(ImDrawList *draw, const EditorCameraBasis &cam,
-                          const EditorLevelEffect &fx, ImU32 color, float thickness)
+void DrawWireOrientedCylinder(ImDrawList *draw, const EditorCameraBasis &cam, const float base[3],
+                              const float axis[3], float radiusUnits, float heightUnits,
+                              ImU32 color, float thickness)
 {
     constexpr int kSegs = 16;
-    const float r = std::max(0.05f, fx.radius) * kEditorUnitsPerMeter;
-    const float h = std::max(0.10f, fx.height) * kEditorUnitsPerMeter;
-    const float u[3] = { 1.0f, 0.0f, 0.0f };
-    const float v[3] = { 0.0f, 1.0f, 0.0f };
-    const float topCenter[3] = { fx.origin[0], fx.origin[1], fx.origin[2] + h };
-    DrawCircle3D(draw, cam, fx.origin, u, v, r, kSegs, color, thickness);
+    float dir[3] = { axis[0], axis[1], axis[2] };
+    NormalizeDirOrUp(dir);
+    float u[3] = {};
+    float v[3] = {};
+    BuildOrthoBasis(dir, u, v);
+    const float r = std::max(0.05f * kEditorUnitsPerMeter, radiusUnits);
+    const float h = std::max(0.05f * kEditorUnitsPerMeter, heightUnits);
+    const float topCenter[3] = {
+        base[0] + dir[0] * h,
+        base[1] + dir[1] * h,
+        base[2] + dir[2] * h,
+    };
+    DrawCircle3D(draw, cam, base, u, v, r, kSegs, color, thickness);
     DrawCircle3D(draw, cam, topCenter, u, v, r, kSegs, color, thickness);
     for (int i = 0; i < 4; i++)
     {
         const float a = (2.0f * kEffectPi * float(i)) / 4.0f;
         const float c = std::cos(a);
         const float s = std::sin(a);
-        const float bot[3] = { fx.origin[0] + r * c, fx.origin[1] + r * s, fx.origin[2] };
-        const float top[3] = { bot[0], bot[1], fx.origin[2] + h };
+        const float bot[3] = {
+            base[0] + r * (c * u[0] + s * v[0]),
+            base[1] + r * (c * u[1] + s * v[1]),
+            base[2] + r * (c * u[2] + s * v[2]),
+        };
+        const float top[3] = {
+            topCenter[0] + r * (c * u[0] + s * v[0]),
+            topCenter[1] + r * (c * u[1] + s * v[1]),
+            topCenter[2] + r * (c * u[2] + s * v[2]),
+        };
         DrawClippedSeg(draw, cam, bot, top, color, thickness);
     }
+}
+
+void DrawWireHeatCylinder(ImDrawList *draw, const EditorCameraBasis &cam,
+                          const EditorLevelEffect &fx, ImU32 color, float thickness)
+{
+    const float up[3] = { 0.0f, 0.0f, 1.0f };
+    const float r = std::max(0.05f, fx.radius) * kEditorUnitsPerMeter;
+    const float h = std::max(0.10f, fx.height) * kEditorUnitsPerMeter;
+    DrawWireOrientedCylinder(draw, cam, fx.origin, up, r, h, color, thickness);
 }
 
 void DrawWireSpriteEmitter(ImDrawList *draw, const EditorCameraBasis &cam,
@@ -279,6 +304,18 @@ void DrawWireSpriteEmitter(ImDrawList *draw, const EditorCameraBasis &cam,
             tip[2] + coneR * (c * u[2] + s * v[2]),
         };
         DrawClippedSeg(draw, cam, fx.origin, rim, color, thickness * 0.8f);
+    }
+
+    if (fx.heatHaze)
+    {
+        const float heatR = std::max(0.05f, fx.radius) * kEditorUnitsPerMeter;
+        const float heatH =
+            qray::fx::ResolveLevelEffectHeatHeightMeters(fx) * kEditorUnitsPerMeter;
+        const ImU32 heatCol = fx.enabled
+                                  ? IM_COL32(118, 224, 255, selected ? 230 : 135)
+                                  : IM_COL32(128, 128, 128, 90);
+        DrawWireOrientedCylinder(draw, cam, fx.origin, dir, heatR, heatH, heatCol,
+                                 selected ? 1.8f : 1.15f);
     }
 
     if (fx.hideSprites && fx.suppressRadius > 0.05f && selected)
@@ -963,7 +1000,7 @@ bool DrawSingleGpuLayerBody(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEm
 
     if (!gpu.enabled)
     {
-        ImGui::TextDisabled("Layer muted — enable layer_enabled above to edit.");
+        ImGui::TextDisabled("Layer muted - enable layer_enabled above to edit.");
         return edited;
     }
 
@@ -1004,12 +1041,30 @@ void AppendSyncedGpuLayer(EditorLevelEffect &fx, qray::fx::GpuEmitterSpec layerS
     forceOpenLayer = int32_t(fx.GpuLayerCount() - 1u);
 }
 
-bool DrawAddGpuLayerBar(EditorLevelEffect &fx, int32_t &forceOpenLayer)
+void ActivateHeatShimmerLayer(EditorLevelEffect &fx, bool &mutedHeatLayer, bool &forceOpenHeatLayer)
+{
+    fx.heatHaze = true;
+    fx.height = 0.0f;
+    if (fx.radius <= 0.0f)
+    {
+        fx.radius = 0.75f;
+    }
+    if (fx.strength <= 0.0f)
+    {
+        fx.strength = 0.45f;
+    }
+    mutedHeatLayer = false;
+    forceOpenHeatLayer = true;
+}
+
+bool DrawAddGpuLayerBar(EditorLevelEffect &fx, bool hasHeatLayer, int32_t &forceOpenLayer,
+                        bool &mutedHeatLayer, bool &forceOpenHeatLayer)
 {
     bool edited = false;
-    const char *addBtns[2] = { "+ Add Layer", "+ Add From Preset..." };
-    const bool addEn[2] = { fx.GpuLayerCount() < 16u, fx.GpuLayerCount() < 16u };
-    const int32_t addClick = EditorGuiButtonRow(addBtns, addEn, 2);
+    const char *addBtns[3] = { "+ Add Layer", "+ Add Heat Shimmer", "+ Add From Preset..." };
+    const bool addEn[3] = { fx.GpuLayerCount() < 16u, !hasHeatLayer,
+                            fx.GpuLayerCount() < 16u || !hasHeatLayer };
+    const int32_t addClick = EditorGuiButtonRow(addBtns, addEn, 3);
     if (addClick == 0)
     {
         const qray::fx::PresetId defPreset =
@@ -1018,7 +1073,12 @@ bool DrawAddGpuLayerBar(EditorLevelEffect &fx, int32_t &forceOpenLayer)
         AppendSyncedGpuLayer(fx, MakeGpuLayerFromPreset(defPreset), forceOpenLayer);
         edited = true;
     }
-    else if (addClick == 1)
+    else if (addClick == 1 && !hasHeatLayer)
+    {
+        ActivateHeatShimmerLayer(fx, mutedHeatLayer, forceOpenHeatLayer);
+        edited = true;
+    }
+    else if (addClick == 2)
     {
         ImGui::OpenPopup("##AddGpuLayerPresetPopup");
     }
@@ -1037,11 +1097,26 @@ bool DrawAddGpuLayerBar(EditorLevelEffect &fx, int32_t &forceOpenLayer)
             { "Water Bubbles", qray::fx::PresetId::WaterBubbles },
             { "Steam Droplets", qray::fx::PresetId::SteamDroplets },
         };
-        for (const auto &p : kAddPresets)
+        if (fx.GpuLayerCount() < 16u)
         {
-            if (ImGui::MenuItem(p.label))
+            for (const auto &p : kAddPresets)
             {
-                AppendSyncedGpuLayer(fx, MakeGpuLayerFromPreset(p.id), forceOpenLayer);
+                if (ImGui::MenuItem(p.label))
+                {
+                    AppendSyncedGpuLayer(fx, MakeGpuLayerFromPreset(p.id), forceOpenLayer);
+                    edited = true;
+                }
+            }
+        }
+        if (!hasHeatLayer)
+        {
+            if (fx.GpuLayerCount() < 16u)
+            {
+                ImGui::Separator();
+            }
+            if (ImGui::MenuItem("Heat Shimmer (Hot Air)"))
+            {
+                ActivateHeatShimmerLayer(fx, mutedHeatLayer, forceOpenHeatLayer);
                 edited = true;
             }
         }
@@ -1103,7 +1178,7 @@ bool DrawGpuLayerCard(EditorLevelEffect &fx, const EditorLevelEffect *base, size
         forceOpenLayer = -1;
     }
     char cardHeader[160] = {};
-    std::snprintf(cardHeader, sizeof(cardHeader), "%sLayer %zu — %s (%.0f/s)###gpu_layer_card",
+    std::snprintf(cardHeader, sizeof(cardHeader), "%sLayer %zu - %s (%.0f/s)###gpu_layer_card",
                   layer.enabled ? "" : "[OFF] ", li + 1u, kModes[mIdx], layer.spawnRate);
 
     const ImVec4 hdrTint(
@@ -1133,21 +1208,181 @@ bool DrawGpuLayerCard(EditorLevelEffect &fx, const EditorLevelEffect *base, size
     return edited;
 }
 
-bool DrawGpuLayerControls(EditorLevelEffect &fx, const EditorLevelEffect *base)
+struct HeatShimmerClipboard
+{
+    float radius = 0.75f;
+    float height = 0.0f;
+    float strength = 0.45f;
+    float frequency = 1.15f;
+    float speed = 0.75f;
+    float dispersion = 0.14f;
+};
+
+bool DrawHeatShimmerLayerActions(EditorLevelEffect &fx, bool &mutedHeatLayer, bool &outDeleted)
+{
+    static HeatShimmerClipboard s_heatClipboard;
+    static bool s_hasHeatClipboard = false;
+
+    const char *actBtns[3] = { "Copy", "Paste", "Delete" };
+    const bool actEn[3] = { true, s_hasHeatClipboard, true };
+    const int32_t act = EditorGuiButtonRow(actBtns, actEn, 3);
+    if (act == 0)
+    {
+        s_heatClipboard = { fx.radius, fx.height, fx.strength,
+                            fx.frequency, fx.speed, fx.dispersion };
+        s_hasHeatClipboard = true;
+    }
+    else if (act == 1 && s_hasHeatClipboard)
+    {
+        fx.radius = s_heatClipboard.radius;
+        fx.height = s_heatClipboard.height;
+        fx.strength = s_heatClipboard.strength;
+        fx.frequency = s_heatClipboard.frequency;
+        fx.speed = s_heatClipboard.speed;
+        fx.dispersion = s_heatClipboard.dispersion;
+        return true;
+    }
+    else if (act == 2)
+    {
+        fx.heatHaze = false;
+        mutedHeatLayer = false;
+        outDeleted = true;
+        return true;
+    }
+    return false;
+}
+
+bool DrawHeatShimmerLayerBody(EditorLevelEffect &fx, const EditorLevelEffect *base,
+                              bool &mutedHeatLayer)
+{
+    bool edited = false;
+    bool resetEn = false;
+    const bool baseEn = base ? base->heatHaze : fx.heatHaze;
+    const bool prevEn = fx.heatHaze;
+    edited |= EditorGuiCheckbox("effect.heat_layer_enabled", &fx.heatHaze,
+                                { base && fx.heatHaze != baseEn, true, nullptr, nullptr,
+                                  &resetEn });
+    if (resetEn && base)
+    {
+        fx.heatHaze = baseEn;
+        edited = true;
+    }
+    if (fx.heatHaze != prevEn)
+    {
+        mutedHeatLayer = !fx.heatHaze;
+    }
+
+    if (!fx.heatHaze)
+    {
+        ImGui::TextDisabled("Layer muted - enable Layer Enabled above to edit.");
+        return edited;
+    }
+
+    const float defRadius = base ? base->radius : 0.75f;
+    const EffectSliderSpec radSpec = { "effect.radius", 0.1f, 10.0f, "%.2f m" };
+    edited |= DrawEffectSliderWithReset(radSpec, fx.radius, defRadius, base != nullptr);
+
+    const float resolvedHeight = qray::fx::ResolveLevelEffectHeatHeightMeters(fx);
+    char heightFmt[48] = {};
+    if (fx.height <= 0.0f)
+    {
+        std::snprintf(heightFmt, sizeof(heightFmt), "auto (%.2f m)", resolvedHeight);
+    }
+    else
+    {
+        std::snprintf(heightFmt, sizeof(heightFmt), "%%.2f m");
+    }
+    const float defHeight = base ? base->height : 0.0f;
+    const EffectSliderSpec heightSpec = { "effect.heat_layer_height", 0.0f, 12.0f, heightFmt };
+    if (DrawEffectSliderWithReset(heightSpec, fx.height, defHeight, base != nullptr))
+    {
+        if (fx.height > 0.0f && fx.height < 0.05f)
+        {
+            fx.height = 0.0f;
+        }
+        edited = true;
+    }
+
+    edited |= DrawEffectPhysicsSliders(fx, base);
+    return edited;
+}
+
+bool DrawHeatShimmerLayerCard(EditorLevelEffect &fx, const EditorLevelEffect *base, size_t layerIdx,
+                              bool &forceOpenHeatLayer, bool &mutedHeatLayer)
+{
+    ImGui::PushID("heat_shimmer_layer");
+    if (forceOpenHeatLayer)
+    {
+        ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+        forceOpenHeatLayer = false;
+    }
+
+    const float resolvedH = qray::fx::ResolveLevelEffectHeatHeightMeters(fx);
+    char cardHeader[192] = {};
+    if (fx.height <= 0.0f)
+    {
+        std::snprintf(cardHeader, sizeof(cardHeader),
+                      "%sLayer %zu - Heat Shimmer (r=%.2fm, auto %.2fm)###heat_shimmer_layer_card",
+                      fx.heatHaze ? "" : "[OFF] ", layerIdx + 1u, fx.radius, resolvedH);
+    }
+    else
+    {
+        std::snprintf(cardHeader, sizeof(cardHeader),
+                      "%sLayer %zu - Heat Shimmer (r=%.2fm, h=%.2fm)###heat_shimmer_layer_card",
+                      fx.heatHaze ? "" : "[OFF] ", layerIdx + 1u, fx.radius, fx.height);
+    }
+
+    const ImVec4 hdrTint(0.16f, 0.34f, 0.42f, fx.heatHaze ? 0.85f : 0.40f);
+    ImGui::PushStyleColor(ImGuiCol_Header, hdrTint);
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered,
+                          ImVec4(hdrTint.x + 0.08f, hdrTint.y + 0.08f, hdrTint.z + 0.08f, 0.95f));
+    const bool open = ImGui::CollapsingHeader(cardHeader, ImGuiTreeNodeFlags_None);
+    ImGui::PopStyleColor(2);
+
+    bool edited = false;
+    if (open)
+    {
+        const float indentPx = 8.0f * EditorGuiScale();
+        ImGui::Indent(indentPx);
+        bool deleted = false;
+        edited |= DrawHeatShimmerLayerActions(fx, mutedHeatLayer, deleted);
+        if (!deleted)
+        {
+            edited |= DrawHeatShimmerLayerBody(fx, base, mutedHeatLayer);
+        }
+        ImGui::Unindent(indentPx);
+        ImGui::Spacing();
+    }
+    ImGui::PopID();
+    return edited;
+}
+
+bool DrawEffectLayerControls(EditorLevelEffect &fx, const EditorLevelEffect *base,
+                             bool &mutedHeatLayer)
 {
     static int32_t s_forceOpenLayer = -1;
+    static bool s_forceOpenHeatLayer = false;
 
+    const bool hasHeatLayer = fx.heatHaze || mutedHeatLayer;
+    const size_t totalLayers = fx.GpuLayerCount() + (hasHeatLayer ? 1u : 0u);
     char hdrTitle[64] = {};
-    std::snprintf(hdrTitle, sizeof(hdrTitle), "Layers (%zu)", fx.GpuLayerCount());
+    std::snprintf(hdrTitle, sizeof(hdrTitle), "Layers (%zu)", totalLayers);
     EditorGuiSectionHeader(hdrTitle,
-                           "Particle layers for this emitter. Shared vector field controls live in the Vector Field section above.");
-    bool edited = DrawAddGpuLayerBar(fx, s_forceOpenLayer);
+                           "Effect layers for this emitter (GPU particles and Heat Shimmer). Shared vector field controls live in the Vector Field section above.");
+    bool edited =
+        DrawAddGpuLayerBar(fx, hasHeatLayer, s_forceOpenLayer, mutedHeatLayer, s_forceOpenHeatLayer);
 
     int32_t deleteIdx = -1;
     int32_t duplicateIdx = -1;
     for (size_t li = 0; li < fx.GpuLayerCount(); ++li)
     {
         edited |= DrawGpuLayerCard(fx, base, li, s_forceOpenLayer, duplicateIdx, deleteIdx);
+    }
+
+    if (hasHeatLayer)
+    {
+        edited |= DrawHeatShimmerLayerCard(fx, base, fx.GpuLayerCount(), s_forceOpenHeatLayer,
+                                           mutedHeatLayer);
     }
 
     if (duplicateIdx >= 0 && fx.GpuLayerCount() < 16u)
@@ -1256,19 +1491,6 @@ bool DrawSpriteSuppressionFields(EditorLevelEffect &fx, const EditorLevelEffect 
 
     edited |= DrawEffectBoolWithReset("effect.keep_sprite_light", fx.keepSpriteLight,
                                       base ? base->keepSpriteLight : true, base != nullptr);
-    return edited;
-}
-
-bool DrawHeatShimmerControls(EditorLevelEffect &fx, const EditorLevelEffect *base)
-{
-    EditorGuiSectionHeader("Heat Shimmer (Optional)");
-    bool edited = DrawEffectBoolWithReset("effect.heat_haze", fx.heatHaze,
-                                          base ? base->heatHaze : false, base != nullptr);
-    if (fx.heatHaze)
-    {
-        edited |= DrawHeatCylinderDimensions(fx, base);
-        edited |= DrawEffectPhysicsSliders(fx, base);
-    }
     return edited;
 }
 
@@ -1506,6 +1728,7 @@ void EditorApp::RemoveSelectedEffect()
     FinishEffectGizmoDrag(false);
     const std::string removedName = m_levelEffects[size_t(m_selectedEffect)].name;
     m_levelEffects.erase(m_levelEffects.begin() + std::ptrdiff_t(m_selectedEffect));
+    m_mutedHeatShimmerEffect = -1;
     m_hoverEffect = -1;
     m_hoverEffectGizmoAxis = -1;
     if (m_levelEffects.empty())
@@ -1536,6 +1759,7 @@ void EditorApp::GenerateLavaEffectsInEditor()
 {
     m_levelEffects = GenerateLavaHeatEffectsFromScene(m_scene);
     m_selectedEffect = m_levelEffects.empty() ? -1 : 0;
+    m_mutedHeatShimmerEffect = -1;
     m_hoverEffect = -1;
     m_hoverEffectGizmoAxis = -1;
     m_levelTouched = true;
@@ -1785,8 +2009,16 @@ void EditorApp::DrawSpriteEmitterInspector(EditorLevelEffect &fx, const EditorLe
 
     edited |= DrawSharedVectorFieldControls(fx, base);
     edited |= DrawSmokeLayerControls(fx, base);
-    edited |= DrawGpuLayerControls(fx, base);
-    edited |= DrawHeatShimmerControls(fx, base);
+    bool mutedHeatLayer = (m_mutedHeatShimmerEffect == m_selectedEffect) && !fx.heatHaze;
+    edited |= DrawEffectLayerControls(fx, base, mutedHeatLayer);
+    if (mutedHeatLayer)
+    {
+        m_mutedHeatShimmerEffect = m_selectedEffect;
+    }
+    else if (m_mutedHeatShimmerEffect == m_selectedEffect)
+    {
+        m_mutedHeatShimmerEffect = -1;
+    }
 
     if (edited)
     {
@@ -1958,7 +2190,7 @@ void EditorApp::DrawEffectGroupAndClipboardRow(EditorLevelEffect &fx)
             const std::string gKey = qray::fx::LevelEffectGroupKey(fx);
             if (gKey.empty())
             {
-                ImGui::TextDisabled("ungrouped — editing only this effect (set group below)");
+                ImGui::TextDisabled("ungrouped - editing only this effect (set group below)");
             }
             else
             {
@@ -2027,6 +2259,7 @@ void EditorApp::ResetActiveEffectsTab()
     {
     case EditorEffectsTab::Volumes:
         FinishEffectGizmoDrag(false);
+        m_mutedHeatShimmerEffect = -1;
         if (m_selectedEffect >= 0 && size_t(m_selectedEffect) < m_levelEffects.size() &&
             m_levelEffects.size() == m_baselineEffects.size())
         {

@@ -327,20 +327,6 @@ int q2LightVolumeFindLocal(const float3 position)
     return q2LightVolumeFindLocalEx(position, dummyWarmup);
 }
 
-bool q2LightVolumeHasScreenStaleDirtyAabb()
-{
-    const uint dirtyCount = min(globalUniform.finalGatherParams.z, Q2_LIGHT_VOLUME_MAX_DIRTY_AABBS);
-    [unroll]
-    for (uint i = 0u; i < Q2_LIGHT_VOLUME_MAX_DIRTY_AABBS; i++)
-    {
-        if (i < dirtyCount && q2LightVolumeDirtyAabbs[i * 2u].w > 1.5)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool q2LightVolumeResolveInvocation(const uint invocation, out ShLightVolumeInvocation outInv)
 {
     outInv = (ShLightVolumeInvocation)0;
@@ -348,10 +334,9 @@ bool q2LightVolumeResolveInvocation(const uint invocation, out ShLightVolumeInvo
     if (invocation < Q2_LIGHT_VOLUME_PROBES_PER_CASCADE)
     {
         const float4 schedHeader = q2LightVolumeLocal[0];
-        const bool forceCascade0 = q2LightVolumeHasScreenStaleDirtyAabb();
         const uint schedCascade = min(uint(max(schedHeader.z, 0.0) + 0.5), Q2_LIGHT_VOLUME_CASCADES - 1u);
         const uint cutAge = uint(max(schedHeader.w, 0.0) + 0.5);
-        const uint cascade = forceCascade0 ? 0u : schedCascade;
+        const uint cascade = schedCascade;
         const uint slotX = invocation % Q2_LIGHT_VOLUME_DIM;
         const uint slotY = (invocation / Q2_LIGHT_VOLUME_DIM) % Q2_LIGHT_VOLUME_DIM;
         const uint slotZ = invocation / (Q2_LIGHT_VOLUME_DIM * Q2_LIGHT_VOLUME_DIM);
@@ -757,7 +742,17 @@ void q2StoreLightVolumeProbeEma(
         return;
     }
 
-    const float alpha = hasValidHistory ? saturate(blendAlpha) : 1.0;
+    float effAlpha = saturate(blendAlpha);
+    if (hasValidHistory && effAlpha > 0.5)
+    {
+        const float prevDcLum = getLuminance(max(float3(prev.sh[0][0], prev.sh[0][1], prev.sh[0][2]), (float3)0.0));
+        const float curDcLum = getLuminance(max(float3(sh[0][0], sh[0][1], sh[0][2]), (float3)0.0));
+        if (prevDcLum > 0.008 && curDcLum < prevDcLum * 0.25)
+        {
+            effAlpha = 1.0;
+        }
+    }
+    const float alpha = hasValidHistory ? effAlpha : 1.0;
 
     for (uint band = 0u; band < 4u; band++)
     {

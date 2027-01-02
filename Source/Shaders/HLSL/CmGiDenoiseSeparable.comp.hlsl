@@ -216,7 +216,10 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID, ui
     const float sigmaDiff = lerp(1.5, 3.0, saturate(diffHitC / 2.5));
     const float negInv2Sigma2 = -0.5 / (sigmaDiff * sigmaDiff);
     const float lumaC = giDcLuma(cShR, cShG, cShB);
-    const float sunAllowance = max(globalUniform.sunBounce.z, 0.0) * (Q2_FG_SH_C0 * Q2_FG_SH_NORM_FACTOR * 0.88622693 * 0.45);
+    const float activeSunBounce = (globalUniform.directionalLightExists != 0u)
+        ? max(globalUniform.sunBounce.z, 0.0)
+        : 0.0;
+    const float sunAllowance = activeSunBounce * (Q2_FG_SH_C0 * Q2_FG_SH_NORM_FACTOR * 0.88622693 * 0.45);
 
     float4 neighShR = (float4)0.0;
     float4 neighShG = (float4)0.0;

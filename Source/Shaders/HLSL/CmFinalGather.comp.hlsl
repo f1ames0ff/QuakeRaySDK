@@ -166,7 +166,11 @@ bool fgTryTier1ScreenCache(const float3 hitPos, const float3 hitNormalGeom,
         float3 lvIrr = (float3)0.0;
         if (q2SampleLightVolumeOctahedral(hitPos, hitNormalGeom, hitNormalGeom, lvIrr))
         {
-            const float lvCap = max(getLuminance(max(lvIrr * (1.0 / M_PI), (float3)0.0)) * 4.0 + 0.04, globalUniform.sunBounce.z);
+            const float sunTier1Cap =
+                (globalUniform.directionalLightExists != 0u) ? globalUniform.sunBounce.z : 0.0;
+            const float lvCap = max(
+                getLuminance(max(lvIrr * (1.0 / M_PI), (float3)0.0)) * 4.0 + 0.04,
+                sunTier1Cap);
             if (curLum > lvCap && curLum > 1e-6)
             {
                 rawHist *= (lvCap / curLum);
@@ -364,6 +368,13 @@ void fgSampleGuidedHemisphere(const float3 surfPos, const float3 surfNormal,
         return;
     }
 
+    float dirtyMode = 0.0;
+    const float dirtyW = q2LightVolumePointDirtyWeight(surfPos, 1.0, 1.5, dirtyMode);
+    if (dirtyW >= 0.98)
+    {
+        return;
+    }
+
     float probeSh[4][3];
     if (!q2InterpolateLightVolumeShOriented(surfPos, surfNormalGeom, true, probeSh))
     {
@@ -397,7 +408,9 @@ void fgSampleGuidedHemisphere(const float3 surfPos, const float3 surfNormal,
 
     const float3 gAxis = normalize(gRaw + surfNormal * max(0.25 - gDotN, 0.0));
     const float horizonVis = saturate((gDotN + 0.15) / 0.55);
-    const float wGuide = clamp(globalUniform.sunBounce.w * smoothstep(0.15, 0.75, dirAniso) * horizonVis, 0.0, 0.55);
+    const float wGuide = clamp(
+        globalUniform.sunBounce.w * smoothstep(0.15, 0.75, dirAniso) * horizonVis * saturate(1.0 - dirtyW),
+        0.0, 0.55);
     if (!(wGuide > 0.02))
     {
         return;
