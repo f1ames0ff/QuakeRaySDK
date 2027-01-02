@@ -5937,14 +5937,43 @@ bool BindSelectedStageToEmissive(const EditorTexture &tex, int32_t selectedStage
     return true;
 }
 
+bool AreAllShaderStagesDisabled(const EditorTexture &tex, uint32_t disabledStagesMask)
+{
+    bool hasToggleableStage = false;
+    for (size_t i = 0; i < tex.shaderStages.size() && i < 32u; i++)
+    {
+        if (tex.shaderStages[i].isLightmap)
+        {
+            continue;
+        }
+        hasToggleableStage = true;
+        if (((disabledStagesMask >> i) & 1u) == 0u)
+        {
+            return false;
+        }
+    }
+    return hasToggleableStage;
+}
+
 bool DrawShaderStageRows(const EditorTexture &tex, EditorMaterialParams &params,
                          int32_t &selectedStage, int32_t &selectedAnimFrame)
 {
     bool edited = false;
-    if (ImGui::Selectable("Composite (all stages)", selectedStage < 0))
+    const bool allDisabled = AreAllShaderStagesDisabled(tex, params.disabledStagesMask);
+    const char *compositeLabel =
+        allDisabled ? "Composite (all stages disabled)" : "Composite (all stages)";
+    if (allDisabled)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    }
+    if (ImGui::Selectable(compositeLabel, selectedStage < 0))
     {
         selectedStage = -1;
         selectedAnimFrame = 0;
+    }
+    if (allDisabled)
+    {
+        ImGui::PopStyleColor();
     }
 
     for (size_t i = 0; i < tex.shaderStages.size(); i++)
@@ -6114,6 +6143,10 @@ bool EditorApp::DrawMaterialEditorShaderStages(const std::string &matName,
     }
     const BlockPreviewTarget preview =
         MakeBlockPreviewTarget(m_scene, m_textureMaterials, previewIdx);
+    if (m_selectedShaderStage < 0 && AreAllShaderStagesDisabled(*tex, params.disabledStagesMask))
+    {
+        ImGui::TextDisabled("All shader stages disabled in 3D.");
+    }
     DrawSelectedShaderPreviewImage(preview.handle, preview.tex);
     return edited;
 }
