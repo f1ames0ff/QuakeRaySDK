@@ -166,7 +166,11 @@ bool fgTryTier1ScreenCache(const float3 hitPos, const float3 hitNormalGeom,
         float3 lvIrr = (float3)0.0;
         if (q2SampleLightVolumeOctahedral(hitPos, hitNormalGeom, hitNormalGeom, lvIrr))
         {
-            const float lvCap = max(getLuminance(max(lvIrr * (1.0 / M_PI), (float3)0.0)) * 4.0 + 0.04, globalUniform.sunBounce.z);
+            const float sunTier1Cap =
+                (globalUniform.directionalLightExists != 0u) ? globalUniform.sunBounce.z : 0.0;
+            const float lvCap = max(
+                getLuminance(max(lvIrr * (1.0 / M_PI), (float3)0.0)) * 4.0 + 0.04,
+                sunTier1Cap);
             if (curLum > lvCap && curLum > 1e-6)
             {
                 rawHist *= (lvCap / curLum);
@@ -200,6 +204,16 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
         {
             return (float3)0.0;
         }
+        return fgSoftClampRadiance(
+            max(getSkyAmbientMultiplied(rayDir, SKY_DIFFUSE_BOUNCE_LOD), (float3)0.0),
+            skyShoulder);
+    }
+
+    int hitInstId = 0;
+    int hitCustomIdx = 0;
+    unpackInstanceIdAndCustomIndex(payload.instIdAndIndex, hitInstId, hitCustomIdx);
+    if ((hitCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0)
+    {
         return fgSoftClampRadiance(
             max(getSkyAmbientMultiplied(rayDir, SKY_DIFFUSE_BOUNCE_LOD), (float3)0.0),
             skyShoulder);
@@ -354,6 +368,13 @@ void fgSampleGuidedHemisphere(const float3 surfPos, const float3 surfNormal,
         return;
     }
 
+    float dirtyMode = 0.0;
+    const float dirtyW = q2LightVolumePointDirtyWeight(surfPos, 1.0, 1.5, dirtyMode);
+    if (dirtyW >= 0.98)
+    {
+        return;
+    }
+
     float probeSh[4][3];
     if (!q2InterpolateLightVolumeShOriented(surfPos, surfNormalGeom, true, probeSh))
     {
@@ -387,7 +408,9 @@ void fgSampleGuidedHemisphere(const float3 surfPos, const float3 surfNormal,
 
     const float3 gAxis = normalize(gRaw + surfNormal * max(0.25 - gDotN, 0.0));
     const float horizonVis = saturate((gDotN + 0.15) / 0.55);
-    const float wGuide = clamp(globalUniform.sunBounce.w * smoothstep(0.15, 0.75, dirAniso) * horizonVis, 0.0, 0.55);
+    const float wGuide = clamp(
+        globalUniform.sunBounce.w * smoothstep(0.15, 0.75, dirAniso) * horizonVis * saturate(1.0 - dirtyW),
+        0.0, 0.55);
     if (!(wGuide > 0.02))
     {
         return;
@@ -459,13 +482,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const uint instCustomIndex = asuint(surfPosEnc.a);
     const float3 surfNormal = decodeNormal(g_fgNormal.Load(int3(cbPix, 0)).r);
     const float3 surfNormalGeom = decodeNormal(g_fgNormalGeometry.Load(int3(cbPix, 0)).r);
-    const uint cluster = g_fgCluster.Load(int3(cbPix, 0)).r;
+    const uint cluster = unpackQ2Cluster(g_fgCluster.Load(int3(cbPix, 0)).r);
 
     const float3 toCam = safeNormalize(globalUniform.cameraPosition.xyz - surfPos);
     const float3 viewPush = (dot(toCam, surfNormalGeom) > 0.0) ? toCam : (float3)0.0;
     const float3 rayOrigin = surfPos + (surfNormalGeom + viewPush) * (2.5e-4 * globalUniform.sceneUnitsPerHostUnit);
     const float rayTMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
-    const uint cullMask = getIndirectIlluminationCullMask(instCustomIndex);
+    const uint cullMask = q2GetSecondaryNearCullMask(getIndirectIlluminationCullMask(instCustomIndex));
     const uint rayFlags = getAdditionalRayFlags();
 
     const int2 bnCoord = int2(uint2(fgPix) & (BLUE_NOISE_TEXTURE_SIZE - 1u));
@@ -496,8 +519,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             ? min(globalUniform.rayLength, indoorCapDist)
             : globalUniform.rayLength;
         float hitT = fgTMax;
-        const ShPayload diffPayload = traceInlineRay(
-            rayOrigin, diffDir, rayFlags | RAY_FLAG_FORCE_OPAQUE, cullMask, rayTMin, fgTMax, hitT);
+        const ShPayload diffPayload = traceInlineRayOpaque(
+            rayOrigin, diffDir, rayFlags, cullMask, rayTMin, fgTMax, hitT);
         rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
         if (doesPayloadContainHitInfo(diffPayload))
         {

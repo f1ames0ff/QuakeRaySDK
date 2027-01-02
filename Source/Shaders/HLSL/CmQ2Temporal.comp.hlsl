@@ -101,6 +101,15 @@
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "Q2Asvgf.hlsli"
 
+struct TemporalPush_BT
+{
+    uint fuseAdapter;
+};
+[[vk::push_constant]] ConstantBuffer<TemporalPush_BT> push;
+
+#define Q2_TEMPORAL_FIREFLY_FACTOR 8.0
+#define Q2_TEMPORAL_FIREFLY_MIN_LUM 1.0
+
 #define GROUP_SIZE_X 24
 #define GROUP_SIZE_Y 12
 // spatially compute variance in a 3x3 (radius = 1) or a 5x5 (radius = 2) window
@@ -109,6 +118,8 @@
 // size of the shared memory copies of color, depth, and normals
 #define SHARED_SIZE_X (GROUP_SIZE_X + PRELOAD_RADIUS * 2)
 #define SHARED_SIZE_Y (GROUP_SIZE_Y + PRELOAD_RADIUS * 2)
+#define DIR_SHARED_SIZE_X (SHARED_SIZE_X + 2)
+#define DIR_SHARED_SIZE_Y (SHARED_SIZE_Y + 2)
 #define LOWRES_SIZE_X (GROUP_SIZE_X / Q2_GRAD_DWN)
 #define LOWRES_SIZE_Y (GROUP_SIZE_Y / Q2_GRAD_DWN)
 
@@ -125,9 +136,11 @@
 #define LDS_OFF_LF_COCG    (GROUP_PIXEL_COUNT * 4u)
 
 groupshared uint  s_lds_pool[LDS_POOL_UINTS];
+groupshared uint  s_unfilteredDir[DIR_SHARED_SIZE_Y][DIR_SHARED_SIZE_X];
 groupshared float s_depth[SHARED_SIZE_Y][SHARED_SIZE_X];
 groupshared float s_spec_rough[SHARED_SIZE_Y][SHARED_SIZE_X];
 groupshared float s_depth_width[LOWRES_SIZE_Y][LOWRES_SIZE_X];
+groupshared float s_hf_hist[GROUP_SIZE_Y][GROUP_SIZE_X];
 
 void ldsStoreNormalLum(const int yy, const int xx, const uint2 val)
 {
@@ -237,6 +250,77 @@ bool q2IsCurrGradientSample(const int2 p, const int width, const int height)
     return all(pos_grad * Q2_GRAD_DWN + stratum == p);
 }
 
+float3 q2TemporalAntiFireflyFromLds(const int2 pix, const int2 centerLds, const int width, const int height)
+{
+    const float3 center = decodeE5B9G9R9(s_unfilteredDir[centerLds.y][centerLds.x]);
+    const float centerLum = getLuminance(center);
+    if (!isfinite(centerLum))
+    {
+        return (float3)0.0;
+    }
+    if (centerLum < Q2_TEMPORAL_FIREFLY_MIN_LUM)
+    {
+        return center;
+    }
+
+    const bool centerSplit = wasSplit(framebufThroughput_Sampled.Load(int3(pix, 0)).a);
+    const int centerParity = (pix.x + pix.y) & 1;
+
+    float max1 = 1.0f;
+    float max2 = 1.0f;
+    for (int yy = -1; yy <= 1; yy++)
+    {
+        for (int xx = -1; xx <= 1; xx++)
+        {
+            if (xx == 0 && yy == 0)
+            {
+                continue;
+            }
+
+            const int2 p = pix + int2(xx, yy);
+            if (p.x < 0 || p.x >= width || p.y < 0 || p.y >= height)
+            {
+                continue;
+            }
+            if (centerSplit && (((p.x + p.y) & 1) != centerParity))
+            {
+                continue;
+            }
+
+            const float3 c = decodeE5B9G9R9(s_unfilteredDir[centerLds.y + yy][centerLds.x + xx]);
+            const float lum = getLuminance(c);
+            if (!isfinite(lum))
+            {
+                continue;
+            }
+            if (lum > max1)
+            {
+                max2 = max1;
+                max1 = lum;
+            }
+            else if (lum > max2)
+            {
+                max2 = lum;
+            }
+        }
+    }
+
+    const float limit = max2 * Q2_TEMPORAL_FIREFLY_FACTOR;
+    if (centerLum > limit)
+    {
+        return center * (limit / centerLum);
+    }
+
+    return center;
+}
+
+float3 q2TemporalLoadFusedSpec(const int2 p)
+{
+    const float3 raw = texelFetchUnfilteredSpecular(p);
+    const float3 clean = isfinite(getLuminance(raw)) ? max(raw, (float3)0.0) : (float3)0.0;
+    return q2UnpackRGBE(q2PackRGBE(clean * Q2_STORAGE_SCALE_SPEC));
+}
+
 // Preload the color data into shared memory
 void
 preload(const uint3 groupID, const uint linearIdx)
@@ -244,6 +328,20 @@ preload(const uint3 groupID, const uint linearIdx)
     const int2 groupBase = int2(groupID.xy) * int2(GROUP_SIZE_X, GROUP_SIZE_Y) - PRELOAD_RADIUS;
     const int width = (int)globalUniform.renderWidth;
     const int height = (int)globalUniform.renderHeight;
+    const int2 maxCoord = int2(max(width - 1, 0), max(height - 1, 0));
+
+    if (push.fuseAdapter != 0u)
+    {
+        const int2 dirBase = groupBase - int2(1, 1);
+        for (uint di = linearIdx; di < DIR_SHARED_SIZE_X * DIR_SHARED_SIZE_Y; di += GROUP_SIZE_X * GROUP_SIZE_Y)
+        {
+            const int dx = (int)(di % DIR_SHARED_SIZE_X);
+            const int dy = (int)(di / DIR_SHARED_SIZE_X);
+            const int2 loadPix = clamp(dirBase + int2(dx, dy), int2(0, 0), maxCoord);
+            s_unfilteredDir[dy][dx] = framebufUnfilteredDirect_Sampled.Load(int3(loadPix, 0)).r;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
 
     // The size of these shared memory buffers is larger than the group size because we
     // use them for some spatial filtering. So a single load per thread is not enough.
@@ -252,13 +350,21 @@ preload(const uint3 groupID, const uint linearIdx)
         int xx = (int)(linear_idx % SHARED_SIZE_X);
         int yy = (int)(linear_idx / SHARED_SIZE_X);
 
-        int2 ipos = clamp(groupBase + int2(xx, yy), int2(0, 0),
-                          int2(width - 1, height - 1));
+        int2 ipos = clamp(groupBase + int2(xx, yy), int2(0, 0), maxCoord);
         float depth = framebufQ2ViewDepth_Sampled.Load(int3(ipos, 0)).r;
         float3 normal = texelFetchNormal(ipos);
-        float3 color_hf = q2UnpackRGBE(framebufQ2ColorHF_Sampled.Load(int3(ipos, 0)).r);
-        float rough = saturate(framebufMetallicRoughness_Sampled.Load(int3(ipos, 0)).y);
-        const float lumSpec = getLuminance(q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(ipos, 0)).r));
+        float3 color_hf = (push.fuseAdapter != 0u)
+            ? q2UnpackRGBE(q2PackRGBE(
+                  q2TemporalAntiFireflyFromLds(ipos, int2(xx + 1, yy + 1), width, height) * Q2_STORAGE_SCALE_HF))
+            : q2UnpackRGBE(framebufQ2ColorHF_Sampled.Load(int3(ipos, 0)).r);
+        const float2 mr = saturate(framebufMetallicRoughness_Sampled.Load(int3(ipos, 0)).xy);
+        const float rough = mr.y;
+        const bool matteZeroSpec = (globalUniform.finalGatherParams.x != 0u) && (mr.x <= 0.002 && rough >= 0.795);
+        const float lumSpec = matteZeroSpec
+            ? 0.0
+            : getLuminance((push.fuseAdapter != 0u)
+                  ? q2TemporalLoadFusedSpec(ipos)
+                  : q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(ipos, 0)).r));
         const float4 surfPosLoad = framebufSurfacePosition_Sampled.Load(int3(ipos, 0));
         const uint encGeoNorm = texelFetchEncNormalGeometry(ipos);
 
@@ -268,7 +374,7 @@ preload(const uint3 groupID, const uint linearIdx)
                            uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
 
         s_depth[yy][xx] = depth;
-        ldsStoreNormalLum(yy, xx, uint2(packHalf2x16(normal.xy), packHalf2x16(float2(normal.z, getLuminance(color_hf)))));
+        ldsStoreNormalLum(yy, xx, uint2(packHalf2x16(normal.xy), packHalf2x16(float2(normal.z, min(getLuminance(color_hf), 65000.0)))));
         ldsStoreSpecLum(yy, xx, lumSpec);
         s_spec_rough[yy][xx] = rough + (isGrad ? 2.0 : 0.0) + (isFp ? 4.0 : 0.0);
         ldsStoreGeoNormal(yy, xx, encGeoNorm);
@@ -334,20 +440,23 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
     preload(groupID, groupIndex);
     GroupMemoryBarrierWithGroupSync();
 
-    int2 ipos = int2(dispatchThreadID.xy);
     const int width = (int)globalUniform.renderWidth;
     const int height = (int)globalUniform.renderHeight;
+    if (width <= 0 || height <= 0)
+        return;
+    const int2 rawIpos = int2(dispatchThreadID.xy);
+    const bool inBounds = rawIpos.x < width && rawIpos.y < height;
+    const int2 ipos = clamp(rawIpos, int2(0, 0), int2(width - 1, height - 1));
     const float inv_width = 1.0 / globalUniform.renderWidth;
     const float inv_height = 1.0 / globalUniform.renderHeight;
-    const bool inBounds = ipos.x < width && ipos.y < height;
 
     float gradDepth = 0.0;
     Q2SH out_color_lf = q2InitSH();
     float3 out_color_hf = (float3)0.0;
     float4 out_color_histlen_spec = (float4)0.0;
     float4 out_moments_histlen_hf = (float4)0.0;
+    float out_hf_var = 0.0;
 
-    if (inBounds)
     {
         float4 motion = framebufMotion_Sampled.Load(int3(ipos, 0));
         gradDepth = framebufDepthGrad_Sampled.Load(int3(ipos, 0)).r;
@@ -548,7 +657,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         const float grazing_factor = validPrimarySurface ? smoothstep(0.45, 0.10, ndotv_geo) : 0.0;
         // Cap grazing depth tolerance strictly below 0.50 so genuine coplanar depth discontinuities (e.g. 2.4x step) stay rejected.
         const float grazing_depth_tol = lerp(0.10, 0.35, grazing_factor);
-        const bool specDiscarded = false;
+        const bool specDiscarded = (globalUniform.finalGatherParams.x != 0u)
+            && (metal_rough.x <= 0.002 && metal_rough.y >= 0.795);
 
         if (globalUniform.restirParams.z == 0u && abs(depth_curr) <= globalUniform.rayLength)
         {
@@ -670,7 +780,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                         }
 
                         temporal_color_hf           += q2UnpackRGBE(framebufQ2HistColorHF_Prev_Sampled.Load(int3(p, 0)).r) * w_diff;
-                        temporal_moments_histlen_hf += framebufQ2HistMomentsHF_Prev_Sampled.Load(int3(p, 0)).rgba * w_diff;
+                        const float4 prevMomHf = framebufQ2HistMomentsHF_Prev_Sampled.Load(int3(p, 0));
+                        temporal_moments_histlen_hf += float4(
+                            prevMomHf.x,
+                            prevMomHf.x * prevMomHf.x + prevMomHf.y * prevMomHf.y,
+                            prevMomHf.z,
+                            prevMomHf.w) * w_diff;
                         temporal_sum_w_diff         += w_diff;
                     }
 
@@ -778,6 +893,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             }
         }
 
+        s_hf_hist[groupThreadID.y][groupThreadID.x] =
+            (inBounds && temporal_sample_valid_diff && temporal_moments_histlen_hf.b > 2.0)
+                ? min(getLuminance(temporal_color_hf.rgb), 65000.0)
+                : -1.0;
+        GroupMemoryBarrierWithGroupSync();
+
         // Compute spatial moments of HF in a 3x3 window
         float lum_curr_spec;
         float rough_curr_shared;
@@ -820,16 +941,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
                     float dist_z = abs(depth_curr - depth) * gradDepth;
                     const float spatial_depth_tol = lerp(2.0, 3.5, grazing_factor);
-                    if(dist_z < spatial_depth_tol)
+                    const bool geoOk = !validAnySurface ||
+                        (dot(geo_normal_curr, get_shared_geo_normal(groupThreadID, int2(xx, yy))) > 0.85);
+                    if(dist_z < spatial_depth_tol && geoOk)
                     {
                         const float nh1 = max(0.0, dot(normal, normal_curr));
                         const float nh2 = nh1 * nh1;
                         const float nh4 = nh2 * nh2;
                         const float nh8 = nh4 * nh4;
-                        const float nh16 = nh8 * nh8;
-                        const float nh32 = nh16 * nh16;
-                        const float nh64 = nh32 * nh32;
-                        float w_hf = nh64 * nh64;
+                        float w_hf = nh8 * nh8;
 
                         spatial_moments_hf += float2(lum_p_hf * w_hf, lum_p_hf * lum_p_hf * w_hf);
                         spatial_sum_w_hf  += w_hf;
@@ -846,13 +966,26 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         {
             color_curr_lf = q2LoadSH(framebufQ2ColorLF_SH_Sampled, framebufQ2ColorLF_COCG_Sampled, ipos);
         }
-        float3 color_curr_hf = q2UnpackRGBE(framebufQ2ColorHF_Sampled.Load(int3(ipos, 0)).r);
-        float3 color_curr_spec = q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(ipos, 0)).r);
+        float3 color_curr_hf = (push.fuseAdapter != 0u)
+            ? q2UnpackRGBE(q2PackRGBE(
+                  q2TemporalAntiFireflyFromLds(
+                      ipos, int2(groupThreadID.xy) + int2(PRELOAD_RADIUS + 1, PRELOAD_RADIUS + 1), width, height) *
+                  Q2_STORAGE_SCALE_HF))
+            : q2UnpackRGBE(framebufQ2ColorHF_Sampled.Load(int3(ipos, 0)).r);
+        float3 color_curr_spec = specDiscarded
+            ? (float3)0.0
+            : ((push.fuseAdapter != 0u)
+                  ? q2TemporalLoadFusedSpec(ipos)
+                  : q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(ipos, 0)).r));
+        if (specDiscarded)
+        {
+            lum_curr_spec = 0.0;
+        }
 
         // Unified post-gradient 3x3 same-surface neighborhood pass for SPEC:
         // rank-2 neighbor ceiling, gradient infill, RCRS firefly clamp, and NRD-ReBLUR spatial pre-filter.
         float2 spatial_moments_spec = float2(lum_curr_spec, lum_curr_spec * lum_curr_spec);
-        if (is_grad_curr || !specDiscarded)
+        if (!specDiscarded)
         {
             const float spatial_depth_tol_s = lerp(2.0, 3.5, grazing_factor);
             const float roughT = smoothstep(0.04, 0.35, metal_rough.y);
@@ -972,7 +1105,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     {
                         const float kern = (xxP == 0 || yyP == 0) ? 1.0 : 0.5;
                         const float w_c = kern * w_s_mom;
-                        float3 c_n = q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(np, 0)).r);
+                        float3 c_n = (push.fuseAdapter != 0u)
+                            ? q2TemporalLoadFusedSpec(np)
+                            : q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(np, 0)).r);
                         if (lum_spec_n > lumUse && lum_spec_n > 1e-6)
                         {
                             c_n *= (lumUse / lum_spec_n);
@@ -1129,26 +1264,120 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 const float lum_hist_hf = getLuminance(temporal_color_hf.rgb);
                 if (hf5_n >= 4.0)
                 {
+                    const float kHfFloor = 0.0003 * Q2_STORAGE_SCALE_HF;
                     const float mu_hf5 = hf5_m1 / max(hf5_w, 1e-6);
                     const float var_hf5 = max(0.0, hf5_m2 / max(hf5_w, 1e-6) - mu_hf5 * mu_hf5);
                     const float var_temp_hf = max(0.0, temporal_moments_histlen_hf.y -
                                                   temporal_moments_histlen_hf.x * temporal_moments_histlen_hf.x);
-                    const bool is_clear_drop_hf = (lum_hist_hf > mu_hf5 * 1.35 + 0.003 * Q2_STORAGE_SCALE_HF);
+                    const float k_hf = lerp(3.25, 2.50, saturate(globalUniform.gradientMultDiffuse));
+
+                    // Paired same-plane 24x12 LDS tile difference (32 strided taps, 0 extra global reads):
+                    // cancels static shadow edges (H_q - C_q == 0), detects wide/dim flash decay cleanly
+                    // even on dark ceilings, and distinguishes real drops from sparse 5x5 ReSTIR zero-holes.
+                    float tile_sum_h = 0.0;
+                    float tile_sum_c = 0.0;
+                    float tile_sum_d = 0.0;
+                    float tile_sum_d2 = 0.0;
+                    float tile_n = 0.0;
+                    if (abs(depth_curr) <= globalUniform.rayLength)
+                    {
+                        const int2 tileOrigin = int2(groupID.xy) * int2(GROUP_SIZE_X, GROUP_SIZE_Y);
+                        const float depthDenT = max(abs(depth_curr), 0.10);
+                        for (int ty = 1; ty < GROUP_SIZE_Y; ty += 3)
+                        {
+                            for (int tx = 1; tx < GROUP_SIZE_X; tx += 3)
+                            {
+                                const int2 tp = tileOrigin + int2(tx, ty);
+                                if (tp.x >= width || tp.y >= height)
+                                    continue;
+                                if (is_checkerboarded_surface && (((tp.x + tp.y) & 1) != center_parity))
+                                    continue;
+                                const float h_t = s_hf_hist[ty][tx];
+                                if (h_t < 0.0)
+                                    continue;
+                                const int2 addrT = int2(tx + PRELOAD_RADIUS, ty + PRELOAD_RADIUS);
+                                const float d_t = s_depth[addrT.y][addrT.x];
+                                if (abs(d_t) > globalUniform.rayLength || (depth_curr * d_t) <= 0.0)
+                                    continue;
+                                if (abs(depth_curr - d_t) / depthDenT >= 0.12)
+                                    continue;
+                                const bool fp_t = (s_spec_rough[addrT.y][addrT.x] >= 3.5);
+                                if (validPrimarySurface && (fp_t != isFirstPersonPrimary))
+                                    continue;
+                                const float3 gn_t = decodeNormal(ldsLoadGeoNormal(addrT.y, addrT.x));
+                                if (validAnySurface && dot(geo_normal_curr, gn_t) <= 0.85)
+                                    continue;
+                                const float c_t = unpackHalf2x16(ldsLoadNormalLum(addrT.y, addrT.x).y).y;
+                                const float d_q = h_t - c_t;
+                                tile_sum_h += h_t;
+                                tile_sum_c += c_t;
+                                tile_sum_d += d_q;
+                                tile_sum_d2 += d_q * d_q;
+                                tile_n += 1.0;
+                            }
+                        }
+                    }
+
+                    float grad_tile = 0.0;
+                    bool tile_valid = (tile_n >= 6.0);
+                    bool tile_has_light = (mu_hf5 > kHfFloor);
+                    bool tile_confirms_drop = false;
+                    if (tile_valid)
+                    {
+                        const float mu_h_t = tile_sum_h / tile_n;
+                        const float mu_c_t = tile_sum_c / tile_n;
+                        const float mu_d_t = tile_sum_d / tile_n;
+                        const float var_d_t = max(0.0, tile_sum_d2 / tile_n - mu_d_t * mu_d_t);
+                        const float max_t = max(mu_h_t, mu_c_t);
+                        tile_has_light = (mu_c_t > kHfFloor);
+                        const bool tile_noisy = (var_d_t > 0.20 * max_t * max_t);
+                        const float eff_tile_n = (restirActive && tile_noisy)
+                            ? (tile_n / (1.0 + 0.10 * max(tile_n - 1.0, 0.0)))
+                            : tile_n;
+                        // Guard against single-frame all-zero sparse tiles collapsing var_d_t to 0
+                        const float zero_tile_var_floor =
+                            (restirActive && !tile_has_light && var_temp_hf > 0.25 * temporal_moments_histlen_hf.x * temporal_moments_histlen_hf.x)
+                                ? (0.35 * mu_h_t * mu_h_t)
+                                : 0.0;
+                        const float se_tile = sqrt(max(var_d_t, zero_tile_var_floor)) / sqrt(eff_tile_n);
+                        const float tol_tile = max(k_hf * se_tile, 0.12 * max_t) + kHfFloor;
+                        const float excess_tile = max(0.0, abs(mu_d_t) - tol_tile);
+                        const float raw_grad_tile = saturate(excess_tile / max(0.55 * max_t, 1e-4));
+                        const float pix_d = lum_hist_hf - mu_hf5;
+                        const bool same_dir = (mu_d_t * pix_d) > 0.0;
+                        if (same_dir)
+                        {
+                            grad_tile = raw_grad_tile;
+                        }
+                        tile_confirms_drop = (mu_d_t > tol_tile * 0.5);
+                    }
+
+                    const bool is_clear_drop_hf = (lum_hist_hf > mu_hf5 * 1.35 + kHfFloor);
                     const float var_eff_hf = is_clear_drop_hf
-                        ? max(var_hf5, min(var_temp_hf * 0.5, max(var_hf5 * 2.0, mu_hf5 * mu_hf5 * 0.5 + 1e-5 * square(Q2_STORAGE_SCALE_HF))))
+                        ? max(var_hf5, min(var_temp_hf * 0.25, max(var_hf5, mu_hf5 * mu_hf5 * 0.25 + 1e-6 * square(Q2_STORAGE_SCALE_HF))))
                         : max(var_temp_hf, var_hf5);
-                    // Spatial/temporal ReSTIR correlates pixels across small neighborhoods, reducing
-                    // independent CLT samples inside noisy zones; dampen effective n only when ReSTIR
-                    // is active and within-patch noise is high so step/flash clears stay crisp.
-                    const float eff_hf5_n = (restirActive && var_hf5 > 0.20 * mu_hf5 * mu_hf5)
+                    const bool spatial_noisy_hf = (var_hf5 > 0.20 * mu_hf5 * mu_hf5);
+                    const float eff_hf5_n = (restirActive && spatial_noisy_hf)
                         ? (hf5_n / (1.0 + 0.18 * max(hf5_n - 1.0, 0.0)))
                         : hf5_n;
                     const float se_hf5 = sqrt(var_eff_hf) / sqrt(eff_hf5_n);
                     const float max_lum_hf = max(lum_hist_hf, mu_hf5);
-                    const float k_hf = lerp(3.25, 2.50, saturate(globalUniform.gradientMultDiffuse));
-                    const float tol_hf = max(k_hf * se_hf5, 0.12 * max_lum_hf) + 0.003 * Q2_STORAGE_SCALE_HF;
+                    const float tol_hf = max(k_hf * se_hf5, 0.12 * max_lum_hf) + kHfFloor;
                     const float excess_hf = max(0.0, abs(lum_hist_hf - mu_hf5) - tol_hf);
-                    grad_hf_spec.x = saturate(excess_hf / max(0.65 * max_lum_hf, 1e-4));
+                    float grad_5x5 = saturate(excess_hf / max(0.65 * max_lum_hf, 1e-4));
+
+                    // Suppress false 5x5 downward triggers on sparse ReSTIR zero-holes when the
+                    // same-plane tile still receives light and shows no real drop; preserve crisp
+                    // clean non-noisy drops (e.g. sharp moving occluder edges).
+                    const bool is_sparse_zero_hole =
+                        restirActive && tile_valid && tile_has_light && !tile_confirms_drop &&
+                        (mu_hf5 < lum_hist_hf) && (spatial_noisy_hf || mu_hf5 <= kHfFloor);
+                    if (is_sparse_zero_hole)
+                    {
+                        grad_5x5 = 0.0;
+                    }
+
+                    grad_hf_spec.x = max(grad_5x5, grad_tile);
                 }
 
                 if ((hf5_n < 4.0 || (isDynamicSurf && hf5_n < 8.0)) &&
@@ -1238,9 +1467,21 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             out_color_lf = q2MixSH(temporal_color_lf, color_curr_lf, alpha_color_lf);
             out_color_hf.rgb = lerp(temporal_color_hf.rgb, color_curr_hf.rgb, alpha_color_hf);
 
-            out_moments_histlen_hf.rg = lerp(temporal_moments_histlen_hf.rg, spatial_moments_hf.rg, alpha_moments_hf);
+            const float var_temp_hf_upd = max(0.0, temporal_moments_histlen_hf.y -
+                                              temporal_moments_histlen_hf.x * temporal_moments_histlen_hf.x);
+            const float out_m1_hf = lerp(temporal_moments_histlen_hf.x, lum_curr_hf, alpha_moments_hf);
+            const float step_var_w_hf = 1.0 - smoothstep(0.05, 0.35, grad_hf_clean);
+            const float diff_m1_hf = temporal_moments_histlen_hf.x - lum_curr_hf;
+            const float spatial_var3_hf = max(0.0, spatial_moments_hf.y - spatial_moments_hf.x * spatial_moments_hf.x);
+            const float out_var_hf = (temporal_moments_histlen_hf.b <= 3.0)
+                ? lerp(var_temp_hf_upd, spatial_var3_hf, alpha_moments_hf)
+                : (var_temp_hf_upd * (1.0 - alpha_moments_hf)
+                   + step_var_w_hf * alpha_moments_hf * (1.0 - alpha_moments_hf) * diff_m1_hf * diff_m1_hf);
+            out_moments_histlen_hf.x = out_m1_hf;
+            out_moments_histlen_hf.y = out_m1_hf * out_m1_hf + out_var_hf;
             out_moments_histlen_hf.b = hist_len_hf;
             out_moments_histlen_hf.a = hist_len_lf;
+            out_hf_var = out_var_hf;
         }
         else
         {
@@ -1248,6 +1489,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             out_color_lf = color_curr_lf;
             out_color_hf.rgb = color_curr_hf;
             out_moments_histlen_hf = float4(spatial_moments_hf, 1, 1);
+            out_hf_var = max(0.0, spatial_moments_hf.y - spatial_moments_hf.x * spatial_moments_hf.x);
         }
 
         const float2 curr_moments_spec = float2(lum_curr_spec, lum_curr_spec * lum_curr_spec);
@@ -1325,13 +1567,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                         continue;
                     const float dz5 = abs(depth_curr - d5) * gradDepth;
                     const float nd5 = max(0.0, dot(normal_curr, n5));
-                    if (dz5 < sp5_depth_tol && nd5 > 0.7)
+                    const bool geoOk5 = !validAnySurface ||
+                        (dot(geo_normal_curr, get_shared_geo_normal(groupThreadID, int2(xx5, yy5))) > 0.85);
+                    if (dz5 < sp5_depth_tol && geoOk5 && nd5 > 0.5)
                     {
                         const float nd2 = nd5 * nd5;
                         const float nd4 = nd2 * nd2;
-                        const float nd8 = nd4 * nd4;
-                        const float nd16 = nd8 * nd8;
-                        const float w5 = nd16 * nd16;
+                        const float w5 = nd4 * nd4;
                         sum_mom5 += float2(l5, l5 * l5) * w5;
                         sum_w5 += w5;
                     }
@@ -1343,20 +1585,26 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         }
 
         // Store the outputs for further processing by the a-trous filter
-        framebufQ2HistMomentsHF[ipos] = clamp(out_moments_histlen_hf, (float4)0.0, (float4)65000.0);
-        framebufQ2HistMomentsSpec[ipos] = float4(clamp(out_moments_spec, (float2)0.0, (float2)65000.0), 0.0, 0.0);
-        if (globalUniform.finalGatherParams.x == 0u)
+        if (inBounds)
         {
-            Q2_STORE_SH(framebufQ2HistColorLF_SH, framebufQ2HistColorLF_COCG, ipos, out_color_lf);
+            const float outHistStdHf = sqrt(max(0.0, out_hf_var));
+            framebufQ2HistMomentsHF[ipos] = clamp(
+                float4(out_moments_histlen_hf.x, outHistStdHf, out_moments_histlen_hf.b, out_moments_histlen_hf.a),
+                (float4)0.0, (float4)65000.0);
+            framebufQ2HistMomentsSpec[ipos] = float4(clamp(out_moments_spec, (float2)0.0, (float2)65000.0), 0.0, 0.0);
+            if (globalUniform.finalGatherParams.x == 0u)
+            {
+                Q2_STORE_SH(framebufQ2HistColorLF_SH, framebufQ2HistColorLF_COCG, ipos, out_color_lf);
+            }
+            framebufQ2AtrousPingHF[ipos] = (uint4)q2PackRGBE(out_color_hf);
+            framebufQ2AtrousPingSpec[ipos] = (uint4)q2PackRGBE(out_color_histlen_spec.rgb);
+            const float hfStd = sqrt(max(1e-8, atrous_moments_hf.y - atrous_moments_hf.x * atrous_moments_hf.x));
+            const float specStd = sqrt(max(1e-8, atrous_moments_spec.y - atrous_moments_spec.x * atrous_moments_spec.x));
+            framebufQ2AtrousPingMoments[ipos] = clamp(
+                float4(atrous_moments_hf.x, hfStd, atrous_moments_spec.x, specStd),
+                (float4)0.0, (float4)65000.0);
+            framebufQ2FilteredSpec[ipos] = out_color_histlen_spec;
         }
-        framebufQ2AtrousPingHF[ipos] = (uint4)q2PackRGBE(out_color_hf);
-        framebufQ2AtrousPingSpec[ipos] = (uint4)q2PackRGBE(out_color_histlen_spec.rgb);
-        const float hfStd = sqrt(max(1e-8, atrous_moments_hf.y - atrous_moments_hf.x * atrous_moments_hf.x));
-        const float specStd = sqrt(max(1e-8, atrous_moments_spec.y - atrous_moments_spec.x * atrous_moments_spec.x));
-        framebufQ2AtrousPingMoments[ipos] = clamp(
-            float4(atrous_moments_hf.x, hfStd, atrous_moments_spec.x, specStd),
-            (float4)0.0, (float4)65000.0);
-        framebufQ2FilteredSpec[ipos] = out_color_histlen_spec;
     }
 
     if (globalUniform.finalGatherParams.x != 0u)

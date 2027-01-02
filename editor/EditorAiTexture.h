@@ -762,6 +762,6 @@ void PreprocessEditorAiDiffuse(const std::vector<uint8_t> &diffuseRgba, uint32_t
 bool WriteEditorRgbaTga(const std::filesystem::path &path, uint32_t width, uint32_t height,
                         const std::vector<uint8_t> &rgba);
 
-// Builds deterministic relative output path under textures/<kind_dir>/<material>_<kind>.tga
-// (normal_map, height_map, gloss_map, emissive_map, upscaled, delit).
+// Builds deterministic relative output path under textures/upscaled/<kind_dir>/<material>_<kind>.tga
+// (diffuse_map, normal_map, height_map, gloss_map, emissive_map, delit_map).
 std::string BuildGeneratedTextureRelativePath(const std::string &materialName, EditorAiMapKind kind);

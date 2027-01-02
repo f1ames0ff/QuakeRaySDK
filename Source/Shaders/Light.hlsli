@@ -20,6 +20,10 @@
 #include "AliasTable.hlsli"
 #include "Random.hlsli"
 
+#ifndef QR_DIRECT_SPEC_AREA_LIGHTS
+#define QR_DIRECT_SPEC_AREA_LIGHTS 2u
+#endif
+
 struct DirectionalLight
 {
     float3 direction;
@@ -872,7 +876,7 @@ LightSample sampleProjectedAreaLight(const TexturedAreaLight l, const float3 sur
 
 LightSample sampleTexturedAreaLight(const TexturedAreaLight l, const float3 surfPosition, const float2 pointRnd)
 {
-    if (l.projector > 0.5)
+    if (QR_DIRECT_SPEC_AREA_LIGHTS >= 2u && l.projector > 0.5)
     {
         return sampleProjectedAreaLight(l, surfPosition, pointRnd);
     }
@@ -1052,9 +1056,15 @@ LightSample sampleLight(const ShLightEncoded encoded, const float3 surfPosition,
     {
         case LIGHT_TYPE_DIRECTIONAL:       return sampleDirectionalLight       (decodeAsDirectionalLight     (encoded), surfPosition, pointRnd);
         case LIGHT_TYPE_SPHERE:            r =    sampleSphereLight            (decodeAsSphereLight          (encoded), surfPosition, pointRnd); break;
-        case LIGHT_TYPE_TRIANGLE:          r =    sampleTriangleLight          (decodeAsTriangleLight        (encoded), surfPosition, pointRnd); break;
         case LIGHT_TYPE_SPOT:              r =    sampleSpotLight              (decodeAsSpotLight            (encoded), surfPosition, pointRnd); break;
-        case LIGHT_TYPE_TEXTURED_AREA:     r =    sampleTexturedAreaLight      (decodeAsTexturedAreaLight    (encoded), surfPosition, pointRnd); break;
+        case LIGHT_TYPE_TRIANGLE:
+            if (QR_DIRECT_SPEC_AREA_LIGHTS == 0u) return emptyLightSample();
+            r = sampleTriangleLight(decodeAsTriangleLight(encoded), surfPosition, pointRnd);
+            break;
+        case LIGHT_TYPE_TEXTURED_AREA:
+            if (QR_DIRECT_SPEC_AREA_LIGHTS == 0u) return emptyLightSample();
+            r = sampleTexturedAreaLight(decodeAsTexturedAreaLight(encoded), surfPosition, pointRnd);
+            break;
         default:                           return emptyLightSample();
     }
     if (r.dw > 0.0)
@@ -1330,7 +1340,7 @@ LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 s
                                        const bool hasSurfNormals, const bool allowBackFace,
                                        const uint sampleSeed, const uint saltBase, const float capArea)
 {
-    if (l.projector > 0.5)
+    if (QR_DIRECT_SPEC_AREA_LIGHTS >= 2u && l.projector > 0.5)
     {
         LightSample proj = sampleProjectedAreaLight(l, surfPosition, rnd16_2(sampleSeed, saltBase));
         proj.dw = q2CapAreaLightSolidAngle(capArea, proj.dw);
@@ -1852,7 +1862,7 @@ LightSample sampleLightDirectRis(const ShLightEncoded encoded, const float3 surf
 {
     outMemberPdf = 1.0;
 
-    if (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA)
+    if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && encoded.lightType == LIGHT_TYPE_TEXTURED_AREA)
     {
         const TexturedAreaLight tal = decodeAsTexturedAreaLight(encoded);
         const uint pointSaltBase = 640u + sampleOrd * 32u;
@@ -1871,7 +1881,7 @@ LightSample sampleLightDirectRis(const ShLightEncoded encoded, const float3 surf
         return r;
     }
 
-    if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+    if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
     {
         const uint pointSaltBase = 640u + sampleOrd * 32u;
         const uint memberSaltBase = q2DtalMemberSaltBase(sampleOrd);
@@ -1886,7 +1896,7 @@ LightSample sampleLightDirectRis(const ShLightEncoded encoded, const float3 surf
     {
         r.dw = min(r.dw, 2.0 * M_PI);
     }
-    else if (encoded.lightType == LIGHT_TYPE_TRIANGLE)
+    else if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && encoded.lightType == LIGHT_TYPE_TRIANGLE)
     {
         const float triArea = length(float3(encoded.data_0.w, encoded.data_1.w, encoded.data_2.w)) * 0.5;
         r.dw = q2CapAreaLightSolidAngle(triArea, r.dw);

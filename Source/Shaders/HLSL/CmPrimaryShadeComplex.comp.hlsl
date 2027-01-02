@@ -218,6 +218,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID, ui
                 firstHitDepthNDC, firstHitDepthLinear, screenEmission,
                 emissionBlendCode, pomRayDist);
 
+            if ((globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_SURFACE_STAINS) != 0u)
             {
                 const float stainLod = clamp(
                     log2(max(firstHitDepthLinear * globalUniform.cameraRayConeSpreadAngle, 1e-4) *
@@ -231,8 +232,11 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID, ui
                 h.vertexEmission += stainEmis;
             }
 
-            applyLavaLiquidWavesCompute(
-                h, max(firstHitDepthLinear * globalUniform.cameraRayConeSpreadAngle, 0.02));
+            if ((globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_LIQUID_WAVES) != 0u)
+            {
+                applyLavaLiquidWavesCompute(
+                    h, max(firstHitDepthLinear * globalUniform.cameraRayConeSpreadAngle, 0.02));
+            }
 
             if (globalUniform.glassBlur == 0u &&
                 globalUniform.reflectRefractMaxDepth > 0u &&

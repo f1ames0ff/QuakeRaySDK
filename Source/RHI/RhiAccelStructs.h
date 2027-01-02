@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -34,6 +35,7 @@
 #include "../ParticleProxies.h"
 #include "../VisibilityChunkGraph.h"
 #include "../VolumetricSmoke.h"
+#include "RhiSubdPass.h"
 
 namespace qray
 {
@@ -231,6 +233,7 @@ public:
     // uploads with QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT). Unlike a Create failure this is not
     // fatal for the frame - only the generated normals are lost.
     bool CreateVertexPreprocessing(const char *pShaderFolderPath);
+    RhiSubdPass *GetSubdPass() const noexcept { return subdPass.get(); }
     bool CreateVisibilityProbe(const char *pShaderFolderPath, nvrhi::IBindingLayout *pRayStatsLayout);
     void RecordVisibilityProbe(nvrhi::ICommandList *pCommandList,
                                uint32_t frameIndex,
@@ -434,6 +437,11 @@ public:
     bool HasGlassGeometry(uint32_t frameIndex) const;
     bool HasWaterOrAcidGeometry(uint32_t frameIndex) const;
     bool HasPortalGeometry(uint32_t frameIndex) const;
+    bool HasWorld1Geometry(uint32_t frameIndex) const;
+    void SetPerformanceTier(uint32_t tier) noexcept { performanceTier = tier; }
+    bool IsSecondaryFarChunkSplitActive(uint32_t frameIndex) const;
+    bool SupportsOpacityMicromap() const noexcept { return supportsOpacityMicromap; }
+    static bool ShouldDropForceNoOpaqueForOmm(uint32_t filterFlags, bool hasAttachedOmm) noexcept;
     bool HasRefractInstances() const { return hasRefractInstances; }
     bool HasLiquidInstances() const { return hasLiquidInstances; }
     bool HasVisibleLiquidInFrustum(const float viewProj[16]) const;
@@ -527,6 +535,7 @@ private:
         // identity, the structure is refit with PerformUpdate instead of recreated and rebuilt.
         std::vector<uint64_t> lastBuildId;
         std::vector<uint32_t> nonLiquidOrigGeomIndices;
+        bool hasAttachedOmm = false;
     };
 
     struct LiquidWaveBlas
@@ -558,6 +567,7 @@ private:
         uint32_t filterId = 0;
         std::vector<uint32_t> origGeomIndices;
         nvrhi::rt::AccelStructHandle handle;
+        bool hasAttachedOmm = false;
     };
 
     struct ChunkOrderEntry
@@ -749,6 +759,7 @@ private:
                                       uint32_t chunkCount);
     bool UploadChunkAabbBuffer(nvrhi::ICommandList *pCommandList);
     void RegisterChunkedStaticPreprocessSlots();
+    bool ComputeSecondaryFarChunkSplitActive(uint32_t frameIndex, uint32_t rayCullMaskWorld) const;
     void AppendStaticChunkInstances(uint32_t frameIndex,
                                     uint32_t rayCullMaskWorld,
                                     bool allowGeometryWithSkyFlag,
@@ -907,6 +918,7 @@ private:
         bool hasGlass = false;
         bool hasWaterOrAcid = false;
         bool hasPortal = false;
+        bool hasWorld1 = false;
     };
 
     struct DynamicParallelPrepContext
@@ -1277,6 +1289,7 @@ private:
         bool hasGlass = false;
         bool hasWaterOrAcid = false;
         bool hasPortal = false;
+        bool hasWorld1 = false;
     };
 
     void RefreshStaticSceneFeatures(uint32_t frameIndex, bool refreshNonMovable, bool refreshMovable);
@@ -1289,6 +1302,10 @@ private:
     std::atomic<uint32_t> frameCulledDynamicGeomCount{ 0u };
     mutable std::mutex visibilitySnapshotMutex;
     bool hasGlassInstances = false;
+    bool supportsOpacityMicromap = false;
+    std::vector<nvrhi::rt::OpacityMicromapHandle> staticOmms;
+    uint32_t performanceTier = 0u;
+    bool secondaryFarChunkSplitActive[MAX_FRAMES_IN_FLIGHT] = {};
     SceneFeatureFlags staticNonMovableFeatures;
     SceneFeatureFlags staticMovableFeatures;
     SceneFeatureFlags dynamicFeatures[MAX_FRAMES_IN_FLIGHT];
@@ -1319,6 +1336,7 @@ private:
     std::vector<DirtyDynamicAabb> prevDynamicFrameAabbs;
     std::vector<std::array<float, 6>> prevDirtyDynamicAabbs;
     mutable std::vector<ShGeometryInstance> partitionedGeomInstScratch;
+    std::unique_ptr<RhiSubdPass> subdPass;
     mutable std::vector<int32_t> chunkMatchPrevScratch;
 
     VisibilityChunkGraph visibilityChunkGraph;

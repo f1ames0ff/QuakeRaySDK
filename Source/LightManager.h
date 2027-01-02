@@ -35,6 +35,7 @@
 namespace qray
 {
 
+struct DirtyLightDecision;
 struct ShDtalMember;
 struct ShLightEncoded;
 
@@ -143,6 +144,8 @@ public:
     uint32_t GetLightCount() const;
     uint32_t GetLightCountPrev() const;
     uint32_t DoesDirectionalLightExist() const;
+    bool HasAreaLights(uint32_t frameIndex) const;
+    bool HasProjectorLights(uint32_t frameIndex) const;
 
     bool GetLastDirectionalLight(float outColor[3], float outDirection[3], float *outAngularRadius) const;
 
@@ -354,6 +357,7 @@ private:
     robin_hood::unordered_flat_map<uint64_t, float> gridReachOverrides;
     bool                        gridReachOverridesActive = false;
     std::vector<LightGridSource> finalizedGridSources;
+    std::vector<LightGridSource> currentDirtyGridSources;
     std::vector<LightGridSource> prevFinalizedGridSources;
     static constexpr uint32_t kPrevGridSourceTableCapacity = 8192u;
     FlatUidTable<kPrevGridSourceTableCapacity> prevGridSourceTable;
@@ -364,6 +368,7 @@ private:
     {
         float peakPower;
         float peakReach;
+        float lifetimePeakPower = 0.0f;
     };
     robin_hood::unordered_flat_map<uint64_t, PeakLightState> peakGridSources;
     struct ActiveDirtyLightAabb
@@ -372,16 +377,20 @@ private:
         float    max[4];
         uint32_t ttlFrames;
         uint32_t screenStaleFrames;
-        bool     probeStale;
+        uint32_t probeStaleFrames;
+        uint32_t postScreenStaleRestoreFrames = 0u;
+        uint32_t lastFrameId = 0u;
+        float    sameFrameDeltaPower = 0.0f;
     };
     static constexpr uint32_t   kDirtyLightTtlFrames = 8u;
     static constexpr uint32_t   kMaxActiveDirtyLightAabbs = 8u;
     std::vector<ActiveDirtyLightAabb> activeDirtyLightAabbs;
     void AddOrMergeDirtyLightAabb(const float bmin[3], const float bmax[3],
-                                  uint32_t frameId, uint32_t screenStaleFrames,
-                                  bool probeStale, uint32_t ttlFrames);
-    void AgeDirtyLightAabbs();
+                                  uint32_t frameId, const DirtyLightDecision &dec,
+                                  float deltaPower, bool isPowerDrop);
+    void AgeDirtyLightAabbs(uint32_t frameId);
     void RecordDynamicLightDeltaAabb(const LightGridSource &cur, const LightGridSource &prev, uint32_t frameId);
+    void RecordExtinguishedLightAabb(const LightGridSource &prev, uint32_t frameId);
     void UpdateDirtyLightAabbs(uint32_t frameId);
     float                       finalizedGridViewOrigin[3] = {};
     bool                        finalizedGridEnabled = false;
@@ -426,6 +435,9 @@ private:
     uint32_t regLightCount_Prev;
     uint32_t dirLightCount;
     uint32_t dirLightCount_Prev;
+
+    uint32_t frameLightTypeMask[MAX_FRAMES_IN_FLIGHT] = {};
+    bool     frameHasProjectorLight[MAX_FRAMES_IN_FLIGHT] = {};
 
     float lastDirLightColor[3];
     float lastDirLightDirection[3];

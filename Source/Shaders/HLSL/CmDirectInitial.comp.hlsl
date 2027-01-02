@@ -34,6 +34,13 @@
 #define DESC_SET_CLOUD_SHADOW 12
 #define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_DIRECT)
 
+[[vk::constant_id(0)]] const uint directSpecAreaLights = 2u;
+[[vk::constant_id(1)]] const uint directSpecShadowMode = 2u;
+[[vk::constant_id(2)]] const uint directSpecHasSss = 1u;
+#define QR_DIRECT_SPEC_AREA_LIGHTS directSpecAreaLights
+#define QR_DIRECT_SPEC_SHADOW_MODE directSpecShadowMode
+#define QR_DIRECT_SPEC_HAS_SSS     directSpecHasSss
+
 #include "RaygenCommon.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Q2LightLists.hlsli"
@@ -76,7 +83,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         : framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
     const uint canonSeed16 = q2RestirDeriveSeed16(seed);
     const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
-    const float sssMask = ((globalUniform.sceneFeatureParams.x & uint(SCENE_FEATURE_HAS_SUBSURFACE)) != 0u)
+    const float sssMask = (QR_DIRECT_SPEC_HAS_SSS != 0u &&
+                           (globalUniform.sceneFeatureParams.x & uint(SCENE_FEATURE_HAS_SUBSURFACE)) != 0u)
         ? getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)))
         : 0.0;
     const Q2RestirShadeParams params = q2MakeRestirShadeParamsFull(
@@ -114,8 +122,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     int2 historyPacked = pix;
     bool historyIsSplit = false;
     uint sunHint;
+    Q2RestirShadeParams prevParams;
     const bool hasHistory = q2RestirFetchTemporalHistoryEx(
-        pix, regularPix, surf, history, historyPacked, historyIsSplit, sunHint, visCtx);
+        pix, regularPix, surf, params, history, prevParams, historyPacked, historyIsSplit, sunHint, visCtx);
 
     float unoccludedMeanW = 0.0;
     uint screenOccHintLight = uint(LIGHT_INDEX_NONE);
@@ -123,21 +132,18 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         seed, canonSeed16, gridCell, params, sunHint, visCtx, unoccludedMeanW, screenOccHintLight);
 
     const uint tileSlot = (uint(max(regularPix.x, 0)) + uint(max(regularPix.y, 0)) * 2u) % 5u;
-    uint occHintLight = (visCtx.occCount > 0u)
+    const bool allowCarryOcc = (((tileSlot + globalUniform.frameId) & 7u) != 0u);
+    uint occHintLight = (allowCarryOcc && visCtx.occCount > 0u)
         ? visCtx.occLights[tileSlot % visCtx.occCount]
         : uint(LIGHT_INDEX_NONE);
-    const uint altOccHintLight = (visCtx.occCount > 1u)
+    const uint altOccHintLight = (allowCarryOcc && visCtx.occCount > 1u)
         ? visCtx.occLights[(tileSlot + 1u) % visCtx.occCount]
         : uint(LIGHT_INDEX_NONE);
-    if (screenOccHintLight != uint(LIGHT_INDEX_NONE) &&
-        (occHintLight == uint(LIGHT_INDEX_NONE) || tileSlot == 0u))
-    {
-        occHintLight = screenOccHintLight;
-    }
 
     uint canonicalLight = uint(LIGHT_INDEX_NONE);
     float3 canonTint = (float3)0.0;
     bool canonWasTinted = false;
+    uint shadowRayCount = 0u;
     if (q2RestirIsUsable(reservoir))
     {
         canonicalLight = q2RestirLightId(reservoir.lightIndex);
@@ -148,7 +154,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
         if (getLuminance(light.color) > 0.0 && q2DirectLightFacing(surf, light, isSun))
         {
-            const float3 vis = q2DirectTraceLight(surf, light, canonicalLight);
+            const float3 vis = q2DirectTraceLightNoStats(surf, light, canonicalLight);
+            shadowRayCount = 1u;
             if (!(getLuminance(vis) > 0.0))
             {
                 flags |= Q2_RESTIR_FLAG_CANON_OCCLUDED;
@@ -201,8 +208,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     if (hasHistory)
     {
-        const Q2RestirShadeParams prevParams = q2RestirFetchPrevShadeParams(
-            historyPacked, historyIsSplit, surf.toViewerDir, params);
         q2RestirMergeSource(reservoir, history, params, prevParams, 16u, true, unoccludedMeanW,
                             rnd16(seed, Q2_RNG_RESTIR_TEMPORAL));
     }
@@ -228,5 +233,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
     }
 
+    if (shadowRayCount > 0u)
+    {
+        rayStatsAddWave(RAY_STATS_CATEGORY_SHADOW_DIRECT, shadowRayCount);
+    }
     q2RestirStoreIntermediateEx(pix, reservoir, flags, canonicalLight, occHintLight, canonTint);
 }

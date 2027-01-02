@@ -203,7 +203,7 @@ constexpr std::array<FbEntry, 4> kGradAtrousBindings = {{
     { FB_IMAGE_INDEX_Q2_GRAD_H_F_SPEC_PONG, true },
 }};
 
-constexpr std::array<FbEntry, 37> kTemporalBindings = {{
+constexpr std::array<FbEntry, 39> kTemporalBindings = {{
     { FB_IMAGE_INDEX_Q2_HIST_MOMENTS_SPEC, true },
     { FB_IMAGE_INDEX_Q2_HIST_COLOR_L_F_S_H, true },
     { FB_IMAGE_INDEX_Q2_HIST_COLOR_L_F_C_O_C_G, true },
@@ -222,6 +222,8 @@ constexpr std::array<FbEntry, 37> kTemporalBindings = {{
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS_PREV, false },
     { FB_IMAGE_INDEX_DEPTH_GRAD, false },
     { FB_IMAGE_INDEX_MOTION, false },
+    { FB_IMAGE_INDEX_UNFILTERED_DIRECT, false },
+    { FB_IMAGE_INDEX_UNFILTERED_SPECULAR, false },
     { FB_IMAGE_INDEX_SURFACE_POSITION, false },
     { FB_IMAGE_INDEX_SURFACE_POSITION_PREV, false },
     { FB_IMAGE_INDEX_VIEW_DIRECTION, false },
@@ -990,6 +992,7 @@ nvrhi::Format MapVkFormat(VkFormat fmt)
     case VK_FORMAT_R32G32_UINT: return nvrhi::Format::RG32_UINT;
     case VK_FORMAT_R32_SFLOAT: return nvrhi::Format::R32_FLOAT;
     case VK_FORMAT_R32_UINT: return nvrhi::Format::R32_UINT;
+    case VK_FORMAT_R16_UINT: return nvrhi::Format::R16_UINT;
     case VK_FORMAT_R8G8B8A8_UNORM: return nvrhi::Format::RGBA8_UNORM;
     case VK_FORMAT_R8G8_UNORM: return nvrhi::Format::RG8_UNORM;
     case VK_FORMAT_R8_UINT: return nvrhi::Format::R8_UINT;
@@ -1497,7 +1500,7 @@ void SynthHarness::InitPipelines(const std::filesystem::path &probeDir)
     adapter = BuildPass(spv("CmQ2Adapter.comp.spv"), kAdapterBindings, true, giDummyLayout, nullptr, waterCausticsDummyLayout);
     gradImg = BuildPass(spv("CmQ2GradientImg.comp.spv"), kGradImgBindings, false, nullptr, nullptr);
     gradAtrous = BuildPass(spv("CmQ2GradientAtrous.comp.spv"), kGradAtrousBindings, true, nullptr, nullptr);
-    temporal = BuildPass(spv("CmQ2Temporal.comp.spv"), kTemporalBindings, false, nullptr, nullptr);
+    temporal = BuildPass(spv("CmQ2Temporal.comp.spv"), kTemporalBindings, true, nullptr, nullptr);
     atrousLf = BuildPass(spv("CmQ2AtrousLF.comp.spv"), kAtrousLfBindings, true, nullptr, nullptr);
     for (uint32_t i = 0; i < 4; i++)
     {
@@ -1551,7 +1554,8 @@ void SynthHarness::RecordFilteredChain(nvrhi::ICommandList *cmd, uint32_t fullGr
             RequireUavBarriers(cmd, std::array<nvrhi::ITexture *, 2>{ fb[p0], fb[p1] });
         }
     }
-    DispatchBundle(cmd, temporal, nullptr, temporalGroupsX, temporalGroupsY, nullptr);
+    const uint32_t zeroPush = 0u;
+    DispatchBundle(cmd, temporal, nullptr, temporalGroupsX, temporalGroupsY, &zeroPush);
     for (uint32_t iter = 0; iter < 4; iter++)
     {
         DispatchBundle(cmd, atrousLf, nullptr, atrousLfGroups, atrousLfGroups, &iter);
@@ -1567,7 +1571,6 @@ void SynthHarness::RecordFilteredChain(nvrhi::ICommandList *cmd, uint32_t fullGr
         { FB_IMAGE_INDEX_Q2_ATROUS_PING_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PING_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PING_MOMENTS },
         { FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PONG_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PONG_MOMENTS },
     };
-    const uint32_t zeroPush = 0u;
     for (uint32_t iter = 0; iter < 4; iter++)
     {
         DispatchBundle(cmd, atrous[iter], giDummySet, fullGroups, fullGroups, &zeroPush, waterCausticsDummySet);
@@ -2861,6 +2864,323 @@ void VerifyPomCavitySpecularOcclusion(const SynthHarness &h, const std::filesyst
               << " groove=" << grooveLum << " ratio=" << (grooveLum / std::max(faceLum, 1e-6)) << ")\n";
 }
 
+uint32_t CpuEncodeNormal(float x, float y, float z)
+{
+    const float len = std::sqrt(x * x + y * y + z * z);
+    const float nx = x / std::max(len, 1e-6f);
+    const float ny = y / std::max(len, 1e-6f);
+    const float nz = std::clamp(z / std::max(len, 1e-6f), -1.0f, 1.0f);
+    const float phi = std::acos(nz);
+    float theta = std::atan2(ny, nx);
+    if (theta < 0.0f) theta += 2.0f * kPi;
+    constexpr float kN = 65536.0f;
+    const uint32_t j = static_cast<uint32_t>(std::lround(phi * (kN - 1.0f) / kPi));
+    const uint32_t k = static_cast<uint32_t>(std::lround(theta * kN / (2.0f * kPi))) & 0xFFFFu;
+    return (j << 16u) | k;
+}
+
+uint32_t CpuPackE5B9G9R9(float r, float g, float b)
+{
+    constexpr int kN = 9;
+    constexpr int kBias = 15;
+    constexpr float kMax = 65408.0f;
+    r = std::clamp(r, 0.0f, kMax);
+    g = std::clamp(g, 0.0f, kMax);
+    b = std::clamp(b, 0.0f, kMax);
+    const float maxC = std::max({ r, g, b });
+    if (maxC <= 0.0f) return 0u;
+    int expP = std::max(-kBias - 1, static_cast<int>(std::floor(std::log2(maxC)))) + 1 + kBias;
+    const int maxS = static_cast<int>(std::lround(maxC * std::ldexp(1.0f, -(expP - kBias - kN))));
+    const int expShared = (maxS != (1 << kN)) ? expP : (expP + 1);
+    const float scale = std::ldexp(1.0f, -(expShared - kBias - kN));
+    const uint32_t rq = std::min(511u, static_cast<uint32_t>(std::lround(r * scale)));
+    const uint32_t gq = std::min(511u, static_cast<uint32_t>(std::lround(g * scale)));
+    const uint32_t bq = std::min(511u, static_cast<uint32_t>(std::lround(b * scale)));
+    return (static_cast<uint32_t>(expShared) << 27u) | (bq << 18u) | (gq << 9u) | rq;
+}
+
+float XorShift01(uint32_t &state)
+{
+    state ^= state << 13u;
+    state ^= state >> 17u;
+    state ^= state << 5u;
+    return float(state & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+}
+
+void WriteDirectGbuffer(nvrhi::ICommandList *cmd, const SynthHarness &h, bool bumpy)
+{
+    const size_t count = size_t(kWidth) * kHeight;
+    std::vector<uint16_t> albedo(count * 4u, FloatToHalf(1.0f));
+    std::vector<uint16_t> tp(count * 4u, FloatToHalf(1.0f));
+    std::vector<uint16_t> viewDir(count * 4u, 0u);
+    std::vector<uint16_t> depthGrad(count, FloatToHalf(250.0f));
+    std::vector<uint16_t> motion(count * 4u, 0u);
+    std::vector<float> depth(count, 5.0f);
+    std::vector<float> pos(count * 4u, 0.0f);
+    std::vector<uint32_t> geoNorm(count, CpuEncodeNormal(0.0f, 0.0f, -1.0f));
+    std::vector<uint32_t> norm(count, CpuEncodeNormal(0.0f, 0.0f, -1.0f));
+    std::vector<uint8_t> mr(count * 2u, 0u);
+    std::vector<uint8_t> isSky(count, 0u);
+
+    for (uint32_t y = 0; y < kHeight; y++)
+    {
+        for (uint32_t x = 0; x < kWidth; x++)
+        {
+            const size_t i = size_t(y) * kWidth + x;
+            tp[i * 4u + 3u] = 0u;
+            viewDir[i * 4u + 2u] = FloatToHalf(1.0f);
+            viewDir[i * 4u + 3u] = FloatToHalf(5.0f);
+            pos[i * 4u + 0u] = (float(x) - float(kWidth) * 0.5f) * 0.05f;
+            pos[i * 4u + 1u] = (float(y) - float(kHeight) * 0.5f) * 0.05f;
+            pos[i * 4u + 2u] = 5.0f;
+            mr[i * 2u + 1u] = 200u;
+            if (bumpy)
+            {
+                const float nx = 0.18f * std::sin(float(x) * 1.1f + float(y) * 0.35f);
+                const float ny = 0.18f * std::cos(float(y) * 1.2f - float(x) * 0.30f);
+                norm[i] = CpuEncodeNormal(nx, ny, -1.0f);
+            }
+        }
+    }
+
+    auto writeAll = [&](FramebufferImageIndex idx, const void *data, size_t rowBytes) {
+        cmd->writeTexture(h.fb[idx], 0, 0, data, rowBytes);
+    };
+    writeAll(FB_IMAGE_INDEX_ALBEDO, albedo.data(), kWidth * 4u * sizeof(uint16_t));
+    writeAll(FB_IMAGE_INDEX_THROUGHPUT, tp.data(), kWidth * 4u * sizeof(uint16_t));
+    writeAll(FB_IMAGE_INDEX_VIEW_DIRECTION, viewDir.data(), kWidth * 4u * sizeof(uint16_t));
+    writeAll(FB_IMAGE_INDEX_DEPTH_GRAD, depthGrad.data(), kWidth * sizeof(uint16_t));
+    writeAll(FB_IMAGE_INDEX_MOTION, motion.data(), kWidth * 4u * sizeof(uint16_t));
+    writeAll(FB_IMAGE_INDEX_Q2_VIEW_DEPTH, depth.data(), kWidth * sizeof(float));
+    writeAll(FB_IMAGE_INDEX_SURFACE_POSITION, pos.data(), kWidth * 4u * sizeof(float));
+    writeAll(FB_IMAGE_INDEX_NORMAL_GEOMETRY, geoNorm.data(), kWidth * sizeof(uint32_t));
+    writeAll(FB_IMAGE_INDEX_NORMAL, norm.data(), kWidth * sizeof(uint32_t));
+    writeAll(FB_IMAGE_INDEX_METALLIC_ROUGHNESS, mr.data(), kWidth * 2u * sizeof(uint8_t));
+    writeAll(FB_IMAGE_INDEX_IS_SKY, isSky.data(), kWidth * sizeof(uint8_t));
+}
+
+void RunDirectHfFrame(const SynthHarness &h,
+                      const std::vector<uint32_t> &unfiltDirect,
+                      uint32_t frameId,
+                      bool denoiserOn,
+                      bool bumpy)
+{
+    ShGlobalUniform gu{};
+    static constexpr float kIdent[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const float cam[3] = { 0.0f, 0.0f, 0.0f };
+    Matrix::SetNewViewerPosition(gu.view, kIdent, cam);
+    Matrix::SetNewViewerPosition(gu.viewPrev, kIdent, cam);
+    Matrix::MakeProjectionMatrix(gu.projection, 1.0f, kPi * 0.5f, 0.1f, 1000.0f);
+    std::memcpy(gu.projectionPrev, gu.projection, sizeof(gu.projection));
+    Matrix::Inverse(gu.invView, gu.view);
+    Matrix::Inverse(gu.invProjection, gu.projection);
+
+    gu.renderWidth = static_cast<float>(kWidth);
+    gu.renderHeight = static_cast<float>(kHeight);
+    gu.upscaledRenderWidth = static_cast<float>(kWidth);
+    gu.upscaledRenderHeight = static_cast<float>(kHeight);
+    gu.rayLength = 1000.0f;
+    gu.frameId = frameId;
+    gu.fltEnable[0] = denoiserOn ? 1.0f : 0.0f;
+    gu.fltEnable[1] = 1.0f;
+    gu.gradientMultDiffuse = 0.4f;
+    gu.restirParams[0] = 1u;
+    gu.finalGatherParams[0] = 1u;
+    gu.debugShowFlags = DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE;
+
+    const uint32_t fullGroups = (kWidth + 15u) / 16u;
+    const uint32_t temporalGroupsX = (kWidth + 23u) / 24u;
+    const uint32_t temporalGroupsY = (kHeight + 11u) / 12u;
+    const uint32_t zeroPush = 0u;
+
+    auto cmd = h.device->createCommandList();
+    cmd->open();
+    cmd->writeBuffer(h.globalUniformBuf, &gu, sizeof(gu));
+    WriteDirectGbuffer(cmd, h, bumpy);
+    cmd->writeTexture(h.fb[FB_IMAGE_INDEX_UNFILTERED_DIRECT], 0, 0,
+                      unfiltDirect.data(), kWidth * sizeof(uint32_t));
+    RequireUavBarriers(cmd, std::array<nvrhi::ITexture *, 1>{ h.fb[FB_IMAGE_INDEX_UNFILTERED_DIRECT] });
+    h.DispatchBundle(cmd, h.adapter, h.giDummySet, fullGroups, fullGroups, &zeroPush, h.waterCausticsDummySet);
+    if (denoiserOn)
+    {
+        h.DispatchBundle(cmd, h.temporal, nullptr, temporalGroupsX, temporalGroupsY, nullptr);
+        static constexpr FramebufferImageIndex kAtrousWrites[3][3] = {
+            { FB_IMAGE_INDEX_Q2_HIST_COLOR_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PONG_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PONG_MOMENTS },
+            { FB_IMAGE_INDEX_Q2_ATROUS_PING_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PING_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PING_MOMENTS },
+            { FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PONG_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PONG_MOMENTS },
+        };
+        for (uint32_t iter = 0; iter < 4u; iter++)
+        {
+            h.DispatchBundle(cmd, h.atrous[iter], h.giDummySet, fullGroups, fullGroups,
+                             &zeroPush, h.waterCausticsDummySet);
+            if (iter < 3u)
+            {
+                RequireUavBarriers(cmd, std::array<nvrhi::ITexture *, 3>{
+                    h.fb[kAtrousWrites[iter][0]], h.fb[kAtrousWrites[iter][1]], h.fb[kAtrousWrites[iter][2]] });
+            }
+        }
+    }
+    for (const auto &[srcIdx, dstIdx] : kPrevCopies)
+    {
+        cmd->copyTexture(h.fb[dstIdx], nvrhi::TextureSlice(), h.fb[srcIdx], nvrhi::TextureSlice());
+    }
+    cmd->close();
+    h.device->executeCommandList(cmd);
+    Require(h.device->waitForIdle(), "execute direct HF denoiser frame");
+}
+
+std::vector<uint32_t> BuildCorrelatedDirectFrame(uint32_t &rng, float steady, float pIn, float pOut)
+{
+    constexpr uint32_t kBlk = 6u;
+    const uint32_t bw = (kWidth + kBlk - 1u) / kBlk + 1u;
+    const uint32_t bh = (kHeight + kBlk - 1u) / kBlk + 1u;
+    const uint32_t ox = static_cast<uint32_t>(XorShift01(rng) * float(kBlk));
+    const uint32_t oy = static_cast<uint32_t>(XorShift01(rng) * float(kBlk));
+    std::vector<float> grid(size_t(bw) * bh, 0.0f);
+    for (float &v : grid) v = XorShift01(rng);
+
+    std::vector<uint32_t> out(size_t(kWidth) * kHeight, 0u);
+    const float cx = float(kWidth) * 0.5f;
+    const float cy = float(kHeight) * 0.5f;
+    for (uint32_t y = 0; y < kHeight; y++)
+    {
+        for (uint32_t x = 0; x < kWidth; x++)
+        {
+            const float r = std::hypot(float(x) - cx, float(y) - cy);
+            const float p = (r < 40.0f) ? pIn : pOut;
+            const float u = grid[size_t((y + oy) / kBlk) * bw + ((x + ox) / kBlk)];
+            const float val = (u < p) ? (steady / p) : 0.0f;
+            out[size_t(y) * kWidth + x] = CpuPackE5B9G9R9(val, val, val);
+        }
+    }
+    return out;
+}
+
+double MeanDiskLuminance(const std::vector<float> &rgba, float maxR)
+{
+    const float cx = float(kWidth) * 0.5f;
+    const float cy = float(kHeight) * 0.5f;
+    double sum = 0.0;
+    uint32_t n = 0u;
+    for (uint32_t y = 0; y < kHeight; y++)
+    {
+        for (uint32_t x = 0; x < kWidth; x++)
+        {
+            if (std::hypot(float(x) - cx, float(y) - cy) >= maxR) continue;
+            const size_t p = (size_t(y) * kWidth + x) * 4u;
+            const float r = rgba[p], g = rgba[p + 1u], b = rgba[p + 2u];
+            Require(std::isfinite(r) && std::isfinite(g) && std::isfinite(b), "finite direct HF output");
+            sum += Luminance(r, g, b);
+            n++;
+        }
+    }
+    return (n > 0u) ? (sum / double(n)) : 0.0;
+}
+
+struct DirectHfPostFlashMetrics
+{
+    double minDiskRatio = 1e9;
+    double lateMaxRatio = 0.0;
+    double rawMeanRatio = 0.0;
+};
+
+struct DirectHfEdgeMetrics
+{
+    double darkEdge = 0.0;
+    double litEdge = 0.0;
+};
+
+DirectHfPostFlashMetrics VerifyDirectHfSparsePostFlash(SynthHarness &h, uint32_t &fid)
+{
+    constexpr float kSteady = 0.06f;
+    const float cx = float(kWidth) * 0.5f;
+    const float cy = float(kHeight) * 0.5f;
+    const std::vector<uint32_t> steadyFrame(size_t(kWidth) * kHeight, CpuPackE5B9G9R9(kSteady, kSteady, kSteady));
+    std::vector<uint32_t> flashFrame(size_t(kWidth) * kHeight, 0u);
+    for (uint32_t y = 0; y < kHeight; y++)
+    {
+        for (uint32_t x = 0; x < kWidth; x++)
+        {
+            const float r = std::hypot(float(x) - cx, float(y) - cy);
+            const float rm = r * 0.15f;
+            const float v = kSteady + ((r < 40.0f) ? (20.0f / (rm * rm + 0.08f)) : 0.0f);
+            flashFrame[size_t(y) * kWidth + x] = CpuPackE5B9G9R9(v, v, v);
+        }
+    }
+
+    // Post-explosion sparse 6x6-correlated 1-spp ReSTIR on normal-mapped wall.
+    h.ClearAndPoisonResources();
+    for (uint32_t f = 0; f < 15u; f++) RunDirectHfFrame(h, steadyFrame, fid++, true, true);
+    for (uint32_t f = 0; f < 15u; f++) RunDirectHfFrame(h, flashFrame, fid++, true, true);
+
+    DirectHfPostFlashMetrics m;
+    uint32_t rng = 0x13579BDFu;
+    std::vector<uint32_t> lastSparse;
+    for (uint32_t t = 1u; t <= 24u; t++)
+    {
+        const std::vector<uint32_t> sparse = BuildCorrelatedDirectFrame(rng, kSteady, 0.15f, 0.90f);
+        RunDirectHfFrame(h, sparse, fid++, true, true);
+        if (t == 3u || t == 6u || t == 12u || t == 18u || t == 24u)
+        {
+            const auto out = ReadFloatTexture(h.device, h.fb[FB_IMAGE_INDEX_Q2_COLOR], 4);
+            const double ratio = MeanDiskLuminance(out, 36.0f) / double(kSteady);
+            m.minDiskRatio = std::min(m.minDiskRatio, ratio);
+            if (t >= 12u) m.lateMaxRatio = std::max(m.lateMaxRatio, ratio);
+            Require(ratio >= 0.85,
+                    "Direct HF post-flash sparse ReSTIR must not dip below 0.85x (t=" +
+                        std::to_string(t) + " ratio=" + std::to_string(ratio) + ")");
+        }
+        if (t == 24u) lastSparse = sparse;
+    }
+    RunDirectHfFrame(h, lastSparse, fid++, false, true);
+    const auto rawOut = ReadFloatTexture(h.device, h.fb[FB_IMAGE_INDEX_Q2_COLOR], 4);
+    m.rawMeanRatio = MeanDiskLuminance(rawOut, 36.0f) / double(kSteady);
+    Require(std::isfinite(m.rawMeanRatio), "Direct HF denoiser-off reference output finite");
+    Require(m.lateMaxRatio <= 1.65,
+            "Direct HF post-flash glow settles by t>=12 (max=" + std::to_string(m.lateMaxRatio) + ")");
+    return m;
+}
+
+DirectHfEdgeMetrics VerifyDirectHfCrispShadowEdge(SynthHarness &h, uint32_t &fid)
+{
+    h.ClearAndPoisonResources();
+    std::vector<uint32_t> edgeFrame(size_t(kWidth) * kHeight, 0u);
+    for (uint32_t y = 0; y < kHeight; y++)
+    {
+        for (uint32_t x = kWidth / 2u; x < kWidth; x++)
+        {
+            edgeFrame[size_t(y) * kWidth + x] = CpuPackE5B9G9R9(1.0f, 1.0f, 1.0f);
+        }
+    }
+    for (uint32_t f = 0; f < 20u; f++) RunDirectHfFrame(h, edgeFrame, fid++, true, false);
+    const auto edgeOut = ReadFloatTexture(h.device, h.fb[FB_IMAGE_INDEX_Q2_COLOR], 4);
+    DirectHfEdgeMetrics m;
+    for (uint32_t y = 32u; y < kHeight - 32u; y++)
+    {
+        const size_t pDark = (size_t(y) * kWidth + (kWidth / 2u - 1u)) * 4u;
+        const size_t pLit = (size_t(y) * kWidth + (kWidth / 2u)) * 4u;
+        m.darkEdge += Luminance(edgeOut[pDark], edgeOut[pDark + 1u], edgeOut[pDark + 2u]);
+        m.litEdge += Luminance(edgeOut[pLit], edgeOut[pLit + 1u], edgeOut[pLit + 2u]);
+    }
+    const double rows = double(kHeight - 64u);
+    m.darkEdge /= rows;
+    m.litEdge /= rows;
+    Require(m.darkEdge < 0.05 && m.litEdge > 0.95,
+            "Direct HF denoiser preserves crisp shadow edge (dark=" + std::to_string(m.darkEdge) +
+                " lit=" + std::to_string(m.litEdge) + ")");
+    return m;
+}
+
+void VerifyDirectDiffusePostFlashNoDarkRing(SynthHarness &h)
+{
+    uint32_t fid = 0u;
+    const DirectHfPostFlashMetrics post = VerifyDirectHfSparsePostFlash(h, fid);
+    const DirectHfEdgeMetrics edge = VerifyDirectHfCrispShadowEdge(h, fid);
+    std::cout << "  GPU direct HF post-flash no dark ring OK (minRatio=" << post.minDiskRatio
+              << " lateMax=" << post.lateMaxRatio << " rawSample=" << post.rawMeanRatio
+              << " edge=" << edge.darkEdge << "/" << edge.litEdge << ")\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -2886,6 +3206,7 @@ int main(int argc, char **argv)
             VerifyMatteDielectricWave3Composite(harness, argv[2]);
             VerifyAnalyticMatteDirectSpecModes(harness, argv[2]);
             VerifyPomCavitySpecularOcclusion(harness, argv[2]);
+            VerifyDirectDiffusePostFlashNoDarkRing(harness);
             Require(device->waitForIdle(), "final waitForIdle");
         }
         Require(gpu.errors.load() == 0, "zero Vulkan validation errors");

@@ -123,7 +123,10 @@ float3 volumeHitDirectReflectedRadiance(const Surface hit, const uint seed, cons
     }
 
     direct += volumeHitLocalLights(hit, seed, salt + 1u);
-    const float directCeiling = max(28.0, globalUniform.sunBounce.z * M_PI * 1.25);
+    const float sunDirectAllowance = (globalUniform.directionalLightExists != 0u)
+        ? (globalUniform.sunBounce.z * M_PI * 1.25)
+        : 0.0;
+    const float directCeiling = max(28.0, sunDirectAllowance);
     direct = clamp(direct, (float3)0.0, (float3)directCeiling);
     return direct * hit.albedo;
 }
@@ -157,12 +160,15 @@ float3 volumeHitMultiBounceRadiance(const Surface hit, const float3 directRadian
 {
     float3 radiance = directRadiance;
     float3 prevVolIrr;
-    if (!q2LightVolumeIsProbeHistoryStale(hit.position, 0.25) &&
+    if (!q2LightVolumeIsScreenHistoryStale(hit.position, 0.25) &&
         q2SampleLightVolumeOctahedral(hit.position, hit.normal, hit.toViewerDir, prevVolIrr))
     {
         const float maxBounceAlbedo = (globalUniform.fixedAlbedo.x > 0.0) ? 0.50 : 0.80;
         const float3 bounceAlbedo = clamp(hit.albedo, (float3)0.0, (float3)maxBounceAlbedo);
-        const float multiBounceCap = max(12.0, globalUniform.sunBounce.z);
+        const float sunMultiCap = (globalUniform.directionalLightExists != 0u)
+            ? globalUniform.sunBounce.z
+            : 0.0;
+        const float multiBounceCap = max(12.0, sunMultiCap);
         radiance += min(max(prevVolIrr, (float3)0.0) * (1.0 / M_PI), (float3)multiBounceCap) * bounceAlbedo;
     }
 

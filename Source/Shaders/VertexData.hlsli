@@ -287,7 +287,7 @@ ShTriangle makeTriangle(const ShVertex a, const ShVertex b, const ShVertex c)
     tr.layerTexCoord[2][0] = float3(a.texCoordLayer2U, b.texCoordLayer2U, c.texCoordLayer2U);
     tr.layerTexCoord[2][1] = float3(a.texCoordLayer2V, b.texCoordLayer2V, c.texCoordLayer2V);
 
-    tr.cluster = a.cluster;
+    tr.cluster = a.cluster & 0xFFFFu;
     tr.vertexColors[0] = a.packedColor;
     tr.vertexColors[1] = b.packedColor;
     tr.vertexColors[2] = c.packedColor;
@@ -405,7 +405,7 @@ float3 clampGeneratedVertexNormalToFace(const float3 n, const float3 faceN)
     return (dot(lifted, lifted) > 1e-6) ? normalize(lifted) : faceN;
 }
 
-ShTriangle getTriangle(int instanceID, int instanceCustomIndex, int localGeometryIndex, int primitiveId)
+ShTriangle getTriangleEx(int instanceID, int instanceCustomIndex, int localGeometryIndex, int primitiveId, bool needPrevPositions)
 {
     ShTriangle tr;
 
@@ -436,7 +436,7 @@ ShTriangle getTriangle(int instanceID, int instanceCustomIndex, int localGeometr
             mul(inst.model, float4(transpose(tr.positions)[1], 1.0)).xyz,
             mul(inst.model, float4(transpose(tr.positions)[2], 1.0)).xyz));
 
-        const bool hasPrevInfo = inst.prevBaseVertexIndex != UINT32_MAX;
+        const bool hasPrevInfo = needPrevPositions && (inst.prevBaseVertexIndex != UINT32_MAX);
 
         if (hasPrevInfo)
         {
@@ -489,7 +489,7 @@ ShTriangle getTriangle(int instanceID, int instanceCustomIndex, int localGeometr
             mul(inst.model, prevLocalPos[2]).xyz));
 
         const bool isMovable = (inst.flags & GEOM_INST_FLAG_IS_MOVABLE) != 0;
-        const bool hasPrevInfo = inst.prevBaseVertexIndex != UINT32_MAX;
+        const bool hasPrevInfo = needPrevPositions && (inst.prevBaseVertexIndex != UINT32_MAX);
 
         if (isMovable && hasPrevInfo)
         {
@@ -569,6 +569,16 @@ ShTriangle getTriangle(int instanceID, int instanceCustomIndex, int localGeometr
     tr.subsurfacePacked = inst.subsurfacePacked;
 
     return tr;
+}
+
+ShTriangle getTriangle(int instanceID, int instanceCustomIndex, int localGeometryIndex, int primitiveId)
+{
+    return getTriangleEx(instanceID, instanceCustomIndex, localGeometryIndex, primitiveId, true);
+}
+
+ShTriangle getTriangleCompact(int instanceID, int instanceCustomIndex, int localGeometryIndex, int primitiveId)
+{
+    return getTriangleEx(instanceID, instanceCustomIndex, localGeometryIndex, primitiveId, false);
 }
 
 float3x3 getOnlyCurPositions(int globalGeometryIndex, int instanceCustomIndex, int primitiveId)

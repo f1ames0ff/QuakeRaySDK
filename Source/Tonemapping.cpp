@@ -131,6 +131,12 @@ void Tonemapping::PrepareExposureParams(uint32_t frameIndex, const std::shared_p
                      frame->time < previousTime || frame->timeDelta > 1.0f ||
                      cameraDeltaSquared > 6.25f ? 1u : 0u;
 
+    if (tm->tonemapType == QR_TONEMAP_MODE_SDR)
+    {
+        tm->adaptedLuminance = 0.25f;
+        tm->avgLuminance = 0.25f;
+    }
+
     const float kneeStart      = tm->tmKneeStart;
     const float kneeWhitePoint = tm->tmWhitePoint;
     const float kneeW = (kneeStart * (kneeStart - 2.0f) + kneeWhitePoint) / std::max(kneeWhitePoint - 1.0f, 1e-4f);

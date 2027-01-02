@@ -274,9 +274,10 @@ Instead of writing external Python batch scripts or relying on CUDA-only tools,
 you click the icon next to `texture_base`, `texture_normals`, `texture_height`, or
 `texture_gloss` right while inspecting a wall in the level, generate updated maps
 locally, tweak strength/contrast/orientation in real time, and apply them as
-fixed-path override TGAs grouped by map kind (`textures/normal_map/`,
-`textures/height_map/`, `textures/gloss_map/`, `textures/emissive_map/`,
-`textures/upscaled/`, `textures/delit/`), overwriting each base texture's slot
+fixed-path override TGAs grouped by map kind (`textures/upscaled/diffuse_map/`,
+`textures/upscaled/normal_map/`, `textures/upscaled/height_map/`,
+`textures/upscaled/gloss_map/`, `textures/upscaled/emissive_map/`,
+`textures/upscaled/delit_map/`), overwriting each base texture's slot
 in place instead of accumulating numbered copies.
 
 Everything runs locally on any Vulkan 1.2+ desktop GPU (tested on AMD Radeon

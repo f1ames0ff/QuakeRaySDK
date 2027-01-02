@@ -1148,6 +1148,9 @@ private:
     void RecordDirectPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                           const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
                           const RhiRtPrimaryPass::VertexData &passVertexData);
+    bool TryRecordAsyncSsdoAndDirectPasses(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                           const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
+                                           const RhiRtPrimaryPass::VertexData &passVertexData);
     void RecordDirectAndIndirectPasses(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                        const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
                                        const RhiRtPrimaryPass::VertexData &passVertexData,
@@ -1308,6 +1311,10 @@ private:
                                  ParallelFrameState &state,
                                  bool &gpuFrameTimerStarted,
                                  nvrhi::ITimerQuery *&outFrameQuery);
+    bool FinalizeParallelBridgeAndAsyncLaunch(nvrhi::ICommandList *cmdBridge,
+                                              uint32_t frameIndex,
+                                              const SkyFrameInputs &sky,
+                                              ParallelFrameState &state);
     bool RecordParallelBridgeAndPrepass(uint32_t frameIndex,
                                         const SkyFrameInputs &sky,
                                         ParallelFrameState &state);

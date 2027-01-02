@@ -1118,6 +1118,7 @@ private:
     bool m_effectPlacing = false;
     EditorEffectShape m_effectPlaceShape = EditorEffectShape::HeatBox;
     int32_t m_selectedEffect = -1;
+    int32_t m_mutedHeatShimmerEffect = -1;
     int32_t m_hoverEffect = -1;
     EditorLevelEffect m_effectClipboard;
     bool m_hasEffectClipboard = false;
@@ -1261,6 +1262,7 @@ private:
     bool m_previewPanDragging = false;
     bool m_previewLight = true;
     bool m_previewAutoRotate = false;
+    bool m_previewSubdivide = false;
     bool m_previewIsolateModel = false;
     bool m_showDynamicLevelEntities = true;
     uint32_t m_levelEntityCategoryMask =

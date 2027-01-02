@@ -217,7 +217,7 @@ struct nonwritable
 === descriptor set 2 binding 0: storage class
 StorageBuffer
 === descriptor set 4 binding 25
-image:2D:0:0:0:2:Rgba32ui
+image:2D:0:0:0:2:Rg32ui
 === descriptor set 4 binding 25: storage class
 UniformConstant
 === descriptor set 4 binding 260

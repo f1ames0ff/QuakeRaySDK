@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.97.6 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.98.1 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -108,6 +108,7 @@ set(renderer_SOURCES
     Source/CubemapUploader.cpp
     Source/GeomInfoManager.cpp
     Source/VisibilityChunkGraph.cpp
+    Source/OpacityMicromap.cpp
     Source/UserFunction.cpp
     Source/QrException.cpp
     Source/DLSS.cpp
@@ -155,8 +156,11 @@ set(renderer_SOURCES
     Source/LiquidWaveMesh.cpp
     Source/RHI/RhiLiquidWaveBinding.cpp
     Source/RHI/RhiLiquidWavePass.cpp
+    Source/RHI/RhiSubdPass.cpp
     Source/RHI/RhiSurfaceStainBinding.cpp
     Source/RHI/RhiSurfaceStainPass.cpp
+    Source/SubdivisionCache.cpp
+    Source/SubdivisionMesh.cpp
     Source/RHI/RhiWaterCausticsPass.cpp
     Source/RHI/RhiWaterMurkPass.cpp
     Source/RHI/RhiRtIndirectPass.cpp
@@ -425,6 +429,14 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_liquid_wave_tests COMMAND qray_liquid_wave_tests)
     set_tests_properties(qray_liquid_wave_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_subdivision_tests Tests/SubdivisionTests.cpp
+        Source/SubdivisionMesh.cpp Source/SubdivisionCache.cpp)
+    target_compile_features(qray_subdivision_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_subdivision_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_subdivision_tests PRIVATE Include Source)
+    add_test(NAME qray_subdivision_tests COMMAND qray_subdivision_tests)
+    set_tests_properties(qray_subdivision_tests PROPERTIES TIMEOUT 30)
+
     add_executable(qray_sprite_effects_tests Tests/SpriteEffectsTests.cpp)
     target_compile_features(qray_sprite_effects_tests PRIVATE cxx_std_20)
     target_compile_definitions(qray_sprite_effects_tests PRIVATE QR_STATIC)
@@ -473,6 +485,14 @@ if(QR_BUILD_TESTS)
     target_include_directories(qray_light_grid_tests PRIVATE Include Source)
     add_test(NAME qray_light_grid_tests COMMAND qray_light_grid_tests)
     set_tests_properties(qray_light_grid_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_opacity_micromap_tests Tests/OpacityMicromapTests.cpp Source/OpacityMicromap.cpp)
+    target_compile_features(qray_opacity_micromap_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_opacity_micromap_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_opacity_micromap_tests PRIVATE Include Source)
+    target_link_libraries(qray_opacity_micromap_tests PRIVATE Vulkan::Headers)
+    add_test(NAME qray_opacity_micromap_tests COMMAND qray_opacity_micromap_tests)
+    set_tests_properties(qray_opacity_micromap_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_restir_reservoir_tests Tests/RestirReservoirTests.cpp)
     target_compile_features(qray_restir_reservoir_tests PRIVATE cxx_std_20)
@@ -1079,6 +1099,7 @@ if(QR_BUILD_TESTS)
         Source/Shaders/ColorCompositing.hlsli
         Source/Shaders/Volumetric.hlsli
         Source/Shaders/NearDof.hlsli
+        Source/Shaders/PrepareFinalCommon.hlsli
         Source/Shaders/LPM/ffx_a.h)
     set(QR_REFLECTIONS_PROD_SHADERS
         CmQ2GradientReproject
@@ -1559,6 +1580,36 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_shadow_map_pass_gpu COMMAND qray_shadow_map_pass_gpu "${QR_PROBE_DIR}")
     set_tests_properties(qray_shadow_map_pass_gpu PROPERTIES TIMEOUT 120
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    add_executable(qray_subdivision_gpu Tests/SubdivisionGpuSmoke.cpp)
+    target_compile_features(qray_subdivision_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_subdivision_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_subdivision_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_subdivision_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_subdivision_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_subdivision_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_subdivision_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_subdivision_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_subdivision_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_subdivision_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_subdivision_gpu COMMAND qray_subdivision_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_subdivision_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 endif()
 
 add_library(qray_alias OBJECT Source/rt_alias.c)
@@ -1816,6 +1867,7 @@ if(QR_BUILD_PHYSICS AND TARGET qray_dismember)
             Source/Physics/PhysicsWorld.cpp
             Source/Physics/Ragdoll.cpp
             Source/Physics/Chunks.cpp
+            Source/Physics/RigidBodies.cpp
             Source/Physics/PhysicsDebug.cpp
             Source/Physics/PhysicsSave.cpp)
         add_library(qray_physics STATIC
@@ -1860,7 +1912,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.97.6")
+set(QRAY_RENDERER_VERSION "0.98.1")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember
@@ -1975,6 +2027,7 @@ install(FILES
     docs/spatial-contract.md
     docs/embedding.md
     cmake/nvrhi-max-binding-layouts.patch
+    cmake/nvrhi-opacity-micromap.patch
     DESTINATION ${CMAKE_INSTALL_DOCDIR}
 )
 install(DIRECTORY

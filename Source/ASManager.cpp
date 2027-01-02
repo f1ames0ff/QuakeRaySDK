@@ -26,6 +26,7 @@
 #include "Generated/ShaderCommonC.h"
 #include "CmdLabel.h"
 #include "Matrix.h"
+#include "SubdivisionDefs.h"
 #include "WaterSmoothing.h"
 
 using namespace qray;
@@ -388,12 +389,13 @@ bool ASManager::TryReserveDynamicGeometry(
     const QrGeometryUploadInfo &info,
     const rhi::DynamicDirtyLocalBounds *precomputedBounds,
     DynamicGeometryReservation &outReservation,
-    const VertexCollector::GeometryBounds *precomputedWorldBounds)
+    const VertexCollector::GeometryBounds *precomputedWorldBounds,
+    bool isGpuSubd)
 {
     if (frameIndex < MAX_FRAMES_IN_FLIGHT && info.geomType == QR_GEOMETRY_TYPE_DYNAMIC)
     {
         return collectorDynamic[frameIndex]->TryReserveDynamicGeometry(
-            frameIndex, info, precomputedBounds, outReservation, precomputedWorldBounds);
+            frameIndex, info, precomputedBounds, outReservation, precomputedWorldBounds, isGpuSubd);
     }
 
     assert(0);
@@ -410,6 +412,18 @@ void ASManager::PopulateDynamicGeometry(
     assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
     collectorDynamic[frameIndex]->PopulateDynamicGeometry(
         frameIndex, info, materials, reservation, waterNormalsPreSmoothed);
+}
+
+void ASManager::PopulateDynamicGeometryGpuSubd(
+    uint32_t frameIndex,
+    const QrGeometryUploadInfo &info,
+    std::span<const MaterialTextures, 3> materials,
+    const DynamicGeometryReservation &reservation,
+    bool bakedNormalBasis)
+{
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    collectorDynamic[frameIndex]->PopulateDynamicGeometryGpuSubd(
+        frameIndex, info, materials, reservation, bakedNormalBasis);
 }
 
 void ASManager::ResetStaticGeometry()
@@ -992,6 +1006,7 @@ bool ASManager::CacheNewInstancedMesh(const QrGeometryUploadInfo &info, const In
     record.baseIndex = upload.baseIndex;
     record.indexCount = useIndices ? info.indexCount : UINT32_MAX;
     record.opaque = upload.opaque;
+    record.hasSubdBakedNormals = (info.flags & QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT) != 0u;
     record.generation = generation;
     record.localMin[0] = upload.vertices[0].posX;
     record.localMin[1] = upload.vertices[0].posY;
@@ -1070,6 +1085,7 @@ bool ASManager::TryReserveInstancedGeometry(uint32_t frameIndex, const QrGeometr
     outReservation.baseIndex = record.baseIndex;
     outReservation.vertexCount = record.vertexCount;
     outReservation.indexCount = record.indexCount;
+    outReservation.hasSubdBakedNormals = record.hasSubdBakedNormals;
     std::memcpy(outReservation.localMin, record.localMin, sizeof(record.localMin));
     std::memcpy(outReservation.localMax, record.localMax, sizeof(record.localMax));
     return true;
@@ -1089,6 +1105,14 @@ void ASManager::PopulateInstancedGeometry(uint32_t frameIndex, const QrGeometryU
         reservation.indexCount);
     geomInfo.flags &= ~(GEOM_INST_FLAG_GENERATE_NORMALS | GEOM_INST_FLAG_INVERTED_NORMALS);
     geomInfo.flags |= GEOM_INST_FLAG_IS_MOVABLE;
+    if (reservation.hasSubdBakedNormals)
+    {
+        geomInfo.portalIndex |= PORTAL_FLAG_SUBD_BAKED_NORMALS;
+    }
+    else
+    {
+        geomInfo.portalIndex &= ~uint32_t(PORTAL_FLAG_SUBD_BAKED_NORMALS);
+    }
 
     if ((geomInfo.flags & GEOM_INST_FLAG_SUBSURFACE) != 0u)
     {

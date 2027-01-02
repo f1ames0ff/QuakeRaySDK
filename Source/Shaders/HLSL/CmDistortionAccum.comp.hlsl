@@ -46,7 +46,7 @@ float distAccumReadMaxNonWeaponDepth(const int2 fieldPix, const int2 renderSize)
         {
             const int2 p = clamp(basePix + int2(dx, dy), int2(0, 0), renderSize - 1);
             const int2 cbPix = getCheckerboardPix(p);
-            const float rawDepth = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r;
+            const float rawDepth = abs(framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r);
             float d = (isfinite(rawDepth) && rawDepth > 0.0) ? rawDepth : (globalUniform.rayLength * 2.0);
             const bool isSky = d > globalUniform.rayLength;
             if (isSky && hasOcc)

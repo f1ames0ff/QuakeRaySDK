@@ -107,7 +107,7 @@ float2 computePixelVelocity(const int2 pix, const int2 renderSize, const float2 
         totalMotion = (float2)0.0;
     }
 
-    const float depth = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r;
+    const float depth = abs(framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r);
     const float4 surfacePos = framebufSurfacePosition_Sampled.Load(int3(cbPix, 0));
     const float throughputAlpha = framebufThroughput_Sampled.Load(int3(cbPix, 0)).a;
     const bool validSurfacePos =

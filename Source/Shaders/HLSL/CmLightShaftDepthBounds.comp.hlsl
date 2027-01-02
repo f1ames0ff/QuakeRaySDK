@@ -154,7 +154,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID, ui
         for (int px = px0 + (int)groupThreadID.x; px < px1; px += 8)
         {
             const int2 cbPix = getCheckerboardPix(int2(px, py));
-            float d = depthWorldTex.Load(int3(cbPix, 0)).x;
+            float d = abs(depthWorldTex.Load(int3(cbPix, 0)).x);
             if ((!(d > 0.0) || d > globalUniform.rayLength) && hasOcc)
             {
                 const float occD = occluderDepthTex.Load(int3(px, py, 0));

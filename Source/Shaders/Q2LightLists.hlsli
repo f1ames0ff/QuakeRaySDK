@@ -387,7 +387,7 @@ float q2LightSelectionMassGeomPrecomp(
     const bool allowBackFace, const float3 V, const float3 R, const float baseAlpha,
     const float phongExp, const float phongScale, const float phongWeight)
 {
-    if (encoded.lightType == LIGHT_TYPE_TRIANGLE)
+    if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && encoded.lightType == LIGHT_TYPE_TRIANGLE)
     {
         const TriangleLight l = decodeAsTriangleLight(encoded);
         if (!allowBackFace &&
@@ -406,7 +406,7 @@ float q2LightSelectionMassGeomPrecomp(
         const float3x3 positions = transpose(float3x3(l.position[0], l.position[1], l.position[2]));
         return q2SphericalTriArea(positions, p, n, V, phongExp, phongScale, phongWeight) * triReachW;
     }
-    else if (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA)
+    else if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && encoded.lightType == LIGHT_TYPE_TEXTURED_AREA)
     {
         const float lightArea = encoded.data_7.w;
         if (!(lightArea > 1e-8))
@@ -457,7 +457,7 @@ float q2LightSelectionMassGeomPrecomp(
             halfU = 0.005 * exp2(float(qU - 1u) * (14.643856 / 254.0));
             halfV = 0.005 * exp2(float(qV - 1u) * (14.643856 / 254.0));
             const float maxSpanSq = max(4.0 * max(halfU * halfU, halfV * halfV), 0.04);
-            if (encoded.projector <= 0.5 && distSqFast > 25.0 * maxSpanSq)
+            if ((QR_DIRECT_SPEC_AREA_LIGHTS < 2u || encoded.projector <= 0.5) && distSqFast > 25.0 * maxSpanSq)
             {
                 const float effR = max(sqrt(lightArea * (1.0 / M_PI)), 0.03);
                 if (!allowBackFace && dot(nGeom, -relFast) + effR <= 1e-4)
@@ -525,7 +525,7 @@ float q2LightSelectionMassGeomPrecomp(
         const float du = dot(rel, uAxis);
         const float dv = dot(rel, vAxis);
         float projFrustumW = 1.0;
-        if (encoded.projector > 0.5)
+        if (QR_DIRECT_SPEC_AREA_LIGHTS >= 2u && encoded.projector > 0.5)
         {
             const float maxRad = max(sqrt(halfU * halfU + halfV * halfV), 1e-4);
             const float cOuter = (coneCosOuter > 0.0) ? clamp(coneCosOuter, 0.001, 0.999999) : 0.5;
@@ -610,7 +610,7 @@ float q2LightSelectionMassGeomPrecomp(
 
         return mass * brdfW * max(meanEmiss, 1e-4) * reachW;
     }
-    else if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+    else if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
     {
         const DtalGroupLight l = decodeAsDtalGroupLight(encoded);
         const float radius = max(l.boundsRadius, 0.05);
@@ -733,7 +733,7 @@ float q2LightSelectionMass(const ShLightEncoded encoded, const float3 p, const f
 
 void q2DecodeLightRepresentativeSphere(const ShLightEncoded encoded, out float3 outCenter, out float outRadius)
 {
-    if (encoded.lightType == LIGHT_TYPE_TRIANGLE)
+    if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && encoded.lightType == LIGHT_TYPE_TRIANGLE)
     {
         const float3 p0 = encoded.data_0.xyz;
         const float3 p1 = encoded.data_1.xyz;
@@ -742,7 +742,7 @@ void q2DecodeLightRepresentativeSphere(const ShLightEncoded encoded, out float3 
         outRadius = max(max(length(p0 - outCenter), length(p1 - outCenter)),
                         max(length(p2 - outCenter), 0.02));
     }
-    else if (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA)
+    else if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && encoded.lightType == LIGHT_TYPE_TEXTURED_AREA)
     {
         float3 unitN;
         float3 uAxis;
@@ -761,7 +761,7 @@ void q2DecodeLightRepresentativeSphere(const ShLightEncoded encoded, out float3 
             outRadius = max(sqrt(max(encoded.data_7.w, 0.0) / M_PI), 0.05);
         }
     }
-    else if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+    else if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
     {
         outCenter = encoded.data_2.xyz;
         outRadius = max(encoded.data_1.w, 0.05);

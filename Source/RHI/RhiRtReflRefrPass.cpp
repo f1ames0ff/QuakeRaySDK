@@ -89,7 +89,7 @@ struct FramebufferBinding
     bool allowNotRenderSized = false;
 };
 
-constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 29;
+constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 28;
 constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_ALBEDO,                      true  }, //   0  framebufAlbedo
@@ -97,7 +97,6 @@ constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
     { FB_IMAGE_INDEX_NORMAL,                      true  }, //   3  framebufNormal
     { FB_IMAGE_INDEX_NORMAL_GEOMETRY,             true  }, //   5  framebufNormalGeometry
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS,          true  }, //   7  framebufMetallicRoughness
-    { FB_IMAGE_INDEX_DEPTH_WORLD,                 true  }, //   9  framebufDepthWorld
     { FB_IMAGE_INDEX_DEPTH_NDC,                   true  }, //  12  framebufDepthNdc
     { FB_IMAGE_INDEX_MOTION,                      true  }, //  13  framebufMotion
     { FB_IMAGE_INDEX_MOTION_DLSS,                 true  }, //  31  framebufMotionDlss
@@ -1201,7 +1200,7 @@ void RhiRtReflRefrPass::ClearParticleLayerIfNeeded(nvrhi::ICommandList *pCommand
         return;
     }
 
-    constexpr uint32_t kParticleLayerSlot = 25u;
+    constexpr uint32_t kParticleLayerSlot = 24u;
     static_assert(FRAMEBUFFER_BINDINGS[kParticleLayerSlot].image == FB_IMAGE_INDEX_Q2_PARTICLE_LAYER,
                   "Update kParticleLayerSlot if FRAMEBUFFER_BINDINGS changes");
     const ParticleLayerImageDesc imageDesc = {

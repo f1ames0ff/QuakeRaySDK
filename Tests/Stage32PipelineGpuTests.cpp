@@ -540,6 +540,8 @@ struct FrameConfig
 {
     uint32_t renderW = kBenchWidth;
     uint32_t renderH = kBenchHeight;
+    QrRenderUpscaleTechnique upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
+    QrRenderResolutionMode resolutionMode = QR_RENDER_RESOLUTION_MODE_CUSTOM;
     bool restirEnabled = true;
     bool textured = true;
     uint32_t tonemapType = QR_TONEMAP_MODE_SDR;
@@ -910,9 +912,9 @@ private:
     bool SubmitDrawFrame(const FrameConfig &cfg, double simTime)
     {
         QrDrawFrameRenderResolutionParams res = {};
-        res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
+        res.upscaleTechnique = cfg.upscaleTechnique;
         res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
-        res.resolutionMode = QR_RENDER_RESOLUTION_MODE_CUSTOM;
+        res.resolutionMode = cfg.resolutionMode;
         res.customRenderSize = { cfg.renderW, cfg.renderH };
 
         QrDrawFrameSkyParams sky = {};
@@ -1118,6 +1120,46 @@ private:
                          "dry 1080p framebufferAllocatedBytes exceeded 640 MiB");
     }
 
+    bool CheckDryBalancedFsr3(const FrameConfig &baseCfg,
+                              const FrameMetrics &dryBaseMetrics,
+                              double &simTime)
+    {
+        FrameConfig balCfg = baseCfg;
+        balCfg.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3;
+        balCfg.resolutionMode = QR_RENDER_RESOLUTION_MODE_BALANCED;
+        PassTimingsAvg balAvg;
+        for (int i = 0; i < 16; ++i)
+        {
+            simTime += 1.0 / 60.0;
+            if (!StepFrame(balCfg, simTime, false))
+            {
+                return false;
+            }
+            if (i >= 6)
+            {
+                RecordGpuPassTimings(balAvg);
+            }
+        }
+        const double invBal = balAvg.samples > 0u ? (1.0 / double(balAvg.samples)) : 0.0;
+        std::fprintf(stderr,
+                     "Stage32 Dry 1080p Balanced: samples=%u primary=%.3f ms direct=%.3f ms "
+                     "indirect=%.3f ms compose=%.3f ms total=%.3f ms\n",
+                     balAvg.samples, balAvg.primaryMs * invBal, balAvg.directMs * invBal,
+                     balAvg.indirectMs * invBal, balAvg.composeMs * invBal, balAvg.totalMs * invBal);
+        FrameMetrics balMetrics;
+        if (!CaptureFrame(balCfg, simTime, false, balMetrics))
+        {
+            return false;
+        }
+        const double relDiff =
+            std::abs(balMetrics.meanLuma - dryBaseMetrics.meanLuma) / std::max(dryBaseMetrics.meanLuma, 1e-4);
+        std::fprintf(stderr, "  [dry-balanced-fsr3-sdr] mean=%.3f center=%.3f relDiff=%.4f\n",
+                     balMetrics.meanLuma, balMetrics.centerLuma, relDiff);
+        return CheckCond(balMetrics.nonFiniteCount == 0u, "balanced non-finite pixel detected") &&
+               CheckCond(balMetrics.meanLuma > 0.03 && relDiff < 0.10,
+                         "balanced output unexpectedly dark or diverged from native");
+    }
+
     bool RunDryOpaqueSuite(uint64_t &outDryVram)
     {
         if (!UploadDryOpaqueScene())
@@ -1131,7 +1173,21 @@ private:
             return false;
         }
 
-        if (!CheckVariant("dry-restir-on-tex-sdr", cfg, simTime, false)) { return false; }
+        FrameMetrics dryBaseMetrics;
+        if (!CaptureFrame(cfg, simTime, false, dryBaseMetrics)) { return false; }
+        std::fprintf(stderr, "  [dry-restir-on-tex-sdr] mean=%.3f center=%.3f rgb=(%.3f,%.3f,%.3f)\n",
+                     dryBaseMetrics.meanLuma, dryBaseMetrics.centerLuma,
+                     dryBaseMetrics.meanR, dryBaseMetrics.meanG, dryBaseMetrics.meanB);
+        if (!CheckCond(dryBaseMetrics.nonFiniteCount == 0u, "non-finite pixel detected") ||
+            !CheckCond(dryBaseMetrics.meanLuma > 0.03 && dryBaseMetrics.centerLuma > 0.02,
+                       "variant output unexpectedly dark"))
+        {
+            return false;
+        }
+        if (!CheckDryBalancedFsr3(cfg, dryBaseMetrics, simTime))
+        {
+            return false;
+        }
         cfg.textured = false;
         if (!CheckVariant("dry-restir-on-grey-sdr", cfg, simTime, false)) { return false; }
         cfg.textured = true;

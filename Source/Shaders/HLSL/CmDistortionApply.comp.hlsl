@@ -47,7 +47,7 @@ bool distReadDepthAndWeapon(const int2 pix, const int2 renderSize, out float out
 {
     const int2 safePix = clamp(pix, int2(0, 0), renderSize - 1);
     const int2 cbPix = getCheckerboardPix(safePix);
-    const float rawDepth = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r;
+    const float rawDepth = abs(framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r);
     outDepth = (isfinite(rawDepth) && rawDepth > 0.0) ? rawDepth : (globalUniform.rayLength * 2.0);
     const bool isSky = outDepth > globalUniform.rayLength;
     if (isSky)

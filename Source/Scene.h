@@ -68,11 +68,16 @@ public:
                           bool waterNormalsPreSmoothed = false);
     bool TryReserveDynamicUpload(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
                                  const DynamicUploadBounds &bounds,
-                                 DynamicGeometryReservation &outReservation);
+                                 DynamicGeometryReservation &outReservation,
+                                 bool isGpuSubd = false);
     void PopulateDynamicUpload(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
                                std::span<const MaterialTextures, 3> materials,
                                const DynamicGeometryReservation &reservation,
                                bool waterNormalsPreSmoothed = false);
+    void PopulateDynamicUploadGpuSubd(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
+                                      std::span<const MaterialTextures, 3> materials,
+                                      const DynamicGeometryReservation &reservation,
+                                      bool bakedNormalBasis);
     bool TryUploadInstancedCached(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo);
     bool TryUploadInstanced(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo);
     bool TryReserveInstancedUpload(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,

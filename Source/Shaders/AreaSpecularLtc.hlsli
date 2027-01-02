@@ -55,6 +55,14 @@ float3 q2EvalGgxAlpha(const float3 n, const float3 v, const float3 l,
     return f * (g2Modif * d);
 }
 
+float3 q2RepPointDominantDir(const float3 n, const float3 v, const float roughness)
+{
+    const float3 refl = reflect(-v, n);
+    const float r2 = saturate(roughness) * saturate(roughness);
+    const float domBlend = saturate(r2 * (sqrt(r2) + r2) * 0.35);
+    return safeNormalize(lerp(refl, n, domBlend));
+}
+
 // Karis closest point on a sphere of radius `radius` centered at `center` to ray (origin, dir).
 float3 q2ClosestPointOnSphereToRay(const float3 origin, const float3 dir,
                                    const float3 center, const float radius)
@@ -541,7 +549,7 @@ float3 q2EvalRepPointSphereSpecular(const Surface surf, const float3 center, con
         return (float3)0.0;
     }
 
-    const float3 refl = reflect(-surf.toViewerDir, surf.normal);
+    const float3 refl = q2RepPointDominantDir(surf.normal, surf.toViewerDir, surf.roughness);
     const float3 repPt = q2ClosestPointOnSphereToRay(surf.position, refl, center, safeRadius);
     float3 l = safeNormalize(repPt - surf.position);
     if (!(dot(surf.normal, l) > 0.0 && dot(surf.normalGeom, l) > 0.0))
@@ -587,7 +595,7 @@ float3 q2EvalRepPointSpotSpecular(const Surface surf, const SpotLight sp,
         return (float3)0.0;
     }
 
-    const float3 refl = reflect(-surf.toViewerDir, surf.normal);
+    const float3 refl = q2RepPointDominantDir(surf.normal, surf.toViewerDir, surf.roughness);
     const float3 repPt = q2ClosestPointOnDiskToRay(surf.position, refl, sp.center, sp.direction, safeRadius);
     float3 l = safeNormalize(repPt - surf.position);
     if (!(dot(surf.normal, l) > 0.0 && dot(surf.normalGeom, l) > 0.0))
@@ -622,7 +630,7 @@ float3 q2EvalRepPointTriangleSpecular(const Surface surf, const TriangleLight tr
     const float dCenter = max(length(triCenter - surf.position), DTAL_MIN_DISTANCE);
     outRepDist = dCenter;
 
-    const float3 refl = reflect(-surf.toViewerDir, surf.normal);
+    const float3 refl = q2RepPointDominantDir(surf.normal, surf.toViewerDir, surf.roughness);
     const float3 repPt = q2ClosestPointOnTriangleToRay(
         surf.position, refl, tri.position[0], tri.position[1], tri.position[2]);
     float3 l = safeNormalize(repPt - surf.position);
@@ -716,7 +724,7 @@ float3 q2EvalRepPointRectSpecular(const Surface surf, const float3 boxCenter, co
 
     const float safeHalfU = max(halfU, 0.0);
     const float safeHalfV = max(halfV, 0.0);
-    const float3 refl = reflect(-surf.toViewerDir, surf.normal);
+    const float3 refl = q2RepPointDominantDir(surf.normal, surf.toViewerDir, surf.roughness);
     const float rDotN = dot(refl, unitN);
     const float tHit = (rDotN < -1e-4) ? clamp(-h / rDotN, 0.0, dCenter * 4.0) : dCenter;
     const float3 hitRel = (surf.position + refl * tHit) - boxCenter;
@@ -786,7 +794,7 @@ float3 q2EvalRepPointDiskSpecular(const Surface surf, const float3 diskCenter, c
     }
 
     const float safeRadius = max(diskRadius, 1e-4);
-    const float3 refl = reflect(-surf.toViewerDir, surf.normal);
+    const float3 refl = q2RepPointDominantDir(surf.normal, surf.toViewerDir, surf.roughness);
     float3 evalPt = q2ClosestPointOnDiskToRay(surf.position, refl, diskCenter, unitN, safeRadius);
     float3 l = safeNormalize(evalPt - surf.position);
     if (!(dot(surf.normal, l) > 0.0 && dot(surf.normalGeom, l) > 0.0))
@@ -850,8 +858,11 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
     }
 
     const float groupSpan = max(2.0 * g.boundsRadius, 0.25);
-    const bool useFastLod = (surf.roughness > Q2_LTC_GLOSSY_MAX_ROUGHNESS) ||
-                            (dGroup > Q2_LTC_NEAR_SPAN_MULT * groupSpan);
+    const uint perfTier = q2GetPerfTier();
+    const float ltcMaxRough = (perfTier >= 2u) ? 0.22 : ((perfTier == 1u) ? 0.30 : Q2_LTC_GLOSSY_MAX_ROUGHNESS);
+    const float ltcSpanMult = (perfTier >= 2u) ? 1.8 : ((perfTier == 1u) ? 2.2 : Q2_LTC_NEAR_SPAN_MULT);
+    const bool useFastLod = (surf.roughness > ltcMaxRough) ||
+                            (dGroup > ltcSpanMult * groupSpan);
     const uint textureIndex = asuint(g.textureIndex);
     if (useFastLod)
     {
@@ -1073,13 +1084,13 @@ bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, con
         outSpecular *= q2EvalReachWindow(outRepDist, q2DecodeLightReach(encoded));
         return true;
     }
-    if (lt == LIGHT_TYPE_TRIANGLE)
+    if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && lt == LIGHT_TYPE_TRIANGLE)
     {
         outSpecular = q2EvalRepPointTriangleSpecular(surf, decodeAsTriangleLight(encoded), oneOverPdf, outRepDist);
         outSpecular *= q2EvalReachWindow(outRepDist, q2DecodeLightReach(encoded));
         return true;
     }
-    if (lt == LIGHT_TYPE_TEXTURED_AREA)
+    if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && lt == LIGHT_TYPE_TEXTURED_AREA)
     {
         if (encoded.projector > 0.5)
         {
@@ -1091,8 +1102,11 @@ bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, con
             encoded, unitN, uAxis, vAxis, boxCenter, halfU, halfV);
         const float panelSpan = 2.0 * max(halfU, halfV);
         const float dCenter = length(surf.position - boxCenter);
-        if (hasObb && (surf.roughness > Q2_LTC_GLOSSY_MAX_ROUGHNESS ||
-                       dCenter > Q2_LTC_NEAR_SPAN_MULT * max(panelSpan, 0.25)))
+        const uint perfTier = q2GetPerfTier();
+        const float ltcMaxRough = (perfTier >= 2u) ? 0.22 : ((perfTier == 1u) ? 0.30 : Q2_LTC_GLOSSY_MAX_ROUGHNESS);
+        const float ltcSpanMult = (perfTier >= 2u) ? 1.8 : ((perfTier == 1u) ? 2.2 : Q2_LTC_NEAR_SPAN_MULT);
+        if (hasObb && (surf.roughness > ltcMaxRough ||
+                       dCenter > ltcSpanMult * max(panelSpan, 0.25)))
         {
             const uint textureIndex = asuint(encoded.data_0.w);
             const float meanEmiss = encoded.data_1.w;
@@ -1130,7 +1144,7 @@ bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, con
         outSpecular *= q2EvalReachWindow(outRepDist, q2DecodeLightReach(encoded));
         return true;
     }
-    if (lt == LIGHT_TYPE_DTAL_GROUP)
+    if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && lt == LIGHT_TYPE_DTAL_GROUP)
     {
         bool handled = false;
         outSpecular = q2EvalDtalGroupLtcSpecular(

@@ -306,6 +306,45 @@ void TestMovingAndTeleportingDynamicModels()
     CHECK(!dNewMatched.emit, "new matched dynamic -> not emitted");
 }
 
+void TestTinyProjectilesIgnored()
+{
+    auto makeBox = [](float cx, float cy, float cz, float hx, float hy, float hz) {
+        std::vector<std::array<float, 3>> v;
+        v.reserve(8);
+        for (int i = 0; i < 8; i++)
+        {
+            v.push_back({ cx + ((i & 1) ? hx : -hx),
+                          cy + ((i & 2) ? hy : -hy),
+                          cz + ((i & 4) ? hz : -hz) });
+        }
+        return v;
+    };
+
+    const auto nailPrev = makeBox(0.0f, 0.0f, 1.0f, 0.04f, 0.15f, 0.04f);
+    const auto nailMid = makeBox(0.0f, 0.50f, 1.0f, 0.04f, 0.15f, 0.04f);
+    const auto nailFast = makeBox(0.0f, 1.50f, 1.0f, 0.04f, 0.15f, 0.04f);
+    CHECK(!Decide(nailMid, &nailPrev, DynamicDirtyKind::Dynamic, true).emit,
+          "nail-sized dynamic mesh moving 0.50 m/frame emits no dirty AABB");
+    CHECK(!Decide(nailFast, &nailPrev, DynamicDirtyKind::Dynamic, true).emit,
+          "nail-sized dynamic mesh jumping 1.50 m/frame emits no dirty AABB");
+    CHECK(!Decide(nailPrev, nullptr, DynamicDirtyKind::Dynamic, true).emit,
+          "newly spawned nail-sized dynamic mesh emits no dirty AABB");
+
+    const auto rocketPrev = makeBox(0.0f, 0.0f, 1.0f, 0.075f, 0.25f, 0.075f);
+    const auto rocketFast = makeBox(0.0f, 1.20f, 1.0f, 0.075f, 0.25f, 0.075f);
+    CHECK(!Decide(rocketFast, &rocketPrev, DynamicDirtyKind::Dynamic, true).emit,
+          "rocket-sized dynamic mesh jumping 1.20 m/frame emits no dirty AABB");
+
+    // Flat dynamic panel (1.0 x 0.0 x 1.0 m) has face area 1.0 m^2 and still emits mode 1 / mode 2.
+    const auto panelPrev = makeBox(0.0f, 0.0f, 1.0f, 0.50f, 0.0f, 0.50f);
+    const auto panelMove = makeBox(0.0f, 0.20f, 1.0f, 0.50f, 0.0f, 0.50f);
+    const auto panelJump = makeBox(0.0f, 1.50f, 1.0f, 0.50f, 0.0f, 0.50f);
+    const DynamicDirtyDecision dPanelMove = Decide(panelMove, &panelPrev, DynamicDirtyKind::Dynamic);
+    const DynamicDirtyDecision dPanelJump = Decide(panelJump, &panelPrev, DynamicDirtyKind::Dynamic);
+    CHECK(dPanelMove.emit && dPanelMove.mode == 1.0f, "flat 1x1 m dynamic panel move -> mode 1");
+    CHECK(dPanelJump.emit && dPanelJump.mode == 2.0f, "flat 1x1 m dynamic panel jump -> mode 2");
+}
+
 void TestBrushMovers()
 {
     // Sliding door at 2.5 m/s (60 fps = 0.042 m/frame): probe flush, no cascade-0 starvation.
@@ -567,15 +606,16 @@ void TestDirtyLightPolicyTiers()
     // 2. Moderate local lights avoid probe flush and global cascade-0 lock.
     const DirtyLightDecision modLight = ClassifyDirtyLightChange(0.35f, 0.35f, false);
     const float modExtent = ComputeDirtyLightHalfExtent(10.0f, 0.35f);
-    CHECK(modLight.emit && modLight.screenStaleFrames == 0u && !modLight.probeStale &&
+    CHECK(modLight.emit && modLight.screenStaleFrames == 0u && modLight.probeStaleFrames == 0u &&
               modExtent >= 0.75f && modExtent <= 1.50f,
           "moderate local light (power=0.35) avoids probe flush & cascade-0 lock (r=%.2f)", double(modExtent));
 
-    // 3. Medium-bright local lights flush nearby probes without blocking cascade 0.
+    // 3. Medium-bright local lights flush nearby probes across the moderate TTL without blocking cascade 0.
     const DirtyLightDecision medLight = ClassifyDirtyLightChange(0.75f, 0.75f, false);
-    CHECK(medLight.emit && medLight.screenStaleFrames == 0u && medLight.probeStale &&
+    CHECK(medLight.emit && medLight.screenStaleFrames == 0u &&
+              medLight.probeStaleFrames == qray::kDirtyLightTtlModerateFrames &&
               medLight.ttlFrames == qray::kDirtyLightTtlModerateFrames,
-          "medium-bright local light (power=0.75) flushes probes without cascade-0 lock");
+          "medium-bright local light (power=0.75) flushes probes over moderate TTL without cascade-0 lock");
 
     // 5. Tiny deltas on bright steady lights and non-finite inputs emit nothing.
     const DirtyLightDecision tinyDelta = ClassifyDirtyLightChange(5.0f, 0.10f, false);
@@ -583,28 +623,86 @@ void TestDirtyLightPolicyTiers()
     CHECK(!tinyDelta.emit && !nanInput.emit, "tiny deltas and NaN inputs are ignored");
 }
 
-void TestDirtyLightPolicyFlashesAndWeight()
+void CheckDirtyDecision(const qray::DirtyLightDecision &d, uint32_t expScreen,
+                        uint32_t expProbe, uint32_t expTtl, const char *msg)
+{
+    const bool ok = d.emit && d.screenStaleFrames == expScreen &&
+                    d.probeStaleFrames == expProbe && d.ttlFrames == expTtl;
+    CHECK(ok, "%s", msg);
+}
+
+void TestDirtyLightPolicyProjectilesAndFlashes()
+{
+    using qray::ClassifyDirtyLightChange;
+    using qray::ComputeDirtyLightHalfExtent;
+
+    CheckDirtyDecision(ClassifyDirtyLightChange(3.5f, 0.0f, true), 0u, 0u, qray::kDirtyLightTtlMinorFrames,
+                       "nail projectile move (power=3.5) keeps multi-bounce GI and screen cache active");
+    CheckDirtyDecision(ClassifyDirtyLightChange(3.5f, 3.5f, false), 0u, qray::kDirtyLightTtlModerateFrames,
+                       qray::kDirtyLightTtlModerateFrames,
+                       "nail projectile extinguish (power=3.5) avoids screen-stale multi-bounce drop");
+    CheckDirtyDecision(ClassifyDirtyLightChange(5.5f, 5.5f, false), 0u, qray::kDirtyLightTtlModerateFrames,
+                       qray::kDirtyLightTtlModerateFrames,
+                       "projectile extinguish (power=5.5) stays on mode 1 without multi-bounce drop");
+    CheckDirtyDecision(ClassifyDirtyLightChange(6.5f, 6.5f, false), 2u, qray::kDirtyLightTtlMajorFrames,
+                       qray::kDirtyLightTtlMajorFrames,
+                       "bright extinguish (power=6.5) promotes to mode 2");
+    CheckDirtyDecision(ClassifyDirtyLightChange(10.0f, 0.0f, true), 0u, 0u, qray::kDirtyLightTtlMinorFrames,
+                       "moderate projectile move (power=10.0) avoids screen-stale multi-bounce drop");
+    CheckDirtyDecision(ClassifyDirtyLightChange(10.0f, 10.0f, false), 2u, qray::kDirtyLightTtlMajorFrames,
+                       qray::kDirtyLightTtlMajorFrames,
+                       "bright light extinguish (power=10.0) keeps mode-2 invalidation");
+    CheckDirtyDecision(ClassifyDirtyLightChange(28.0f, 1.68f, false), 2u, qray::kDirtyLightTtlMajorFrames,
+                       qray::kDirtyLightTtlMajorFrames,
+                       "muzzle-flash ramp tail (lifetimePeak=28.0, delta=1.68) keeps mode-2 invalidation");
+    CheckDirtyDecision(ClassifyDirtyLightChange(28.0f, 28.0f, false), 2u, qray::kDirtyLightTtlMajorFrames,
+                       qray::kDirtyLightTtlMajorFrames,
+                       "bright flash toggle keeps mode-2 invalidation");
+    const float flashExtent = ComputeDirtyLightHalfExtent(30.0f, 28.0f);
+    CHECK(flashExtent >= 9.0f, "bright flash keeps full extent (r=%.2f)", double(flashExtent));
+    CheckDirtyDecision(ClassifyDirtyLightChange(28.0f, 0.0f, true), 1u, 0u, qray::kDirtyLightTtlMinorFrames,
+                       "bright light move keeps mode-2 short screen-stale recovery");
+}
+
+void TestDirtyLightPolicyOnsetAndDecay()
 {
     using qray::ClassifyDirtyLightChange;
     using qray::ComputeDirtyLightHalfExtent;
     using qray::DirtyLightDecision;
 
-    // 4. Ramp-tail / bright muzzle flashes / explosions keep full screen-stale + probe flush invalidation.
-    const DirtyLightDecision rampTailToggle = ClassifyDirtyLightChange(1.68f, 1.68f, false);
-    const DirtyLightDecision flashToggle = ClassifyDirtyLightChange(28.0f, 28.0f, false);
-    const DirtyLightDecision flashMove = ClassifyDirtyLightChange(28.0f, 0.0f, true);
-    const float flashExtent = ComputeDirtyLightHalfExtent(30.0f, 28.0f);
-    CHECK(rampTailToggle.emit && rampTailToggle.screenStaleFrames == 2u && rampTailToggle.probeStale &&
-              rampTailToggle.ttlFrames == qray::kDirtyLightTtlMajorFrames,
-          "muzzle-flash ramp tail (power=1.68) keeps mode-2 invalidation");
-    CHECK(flashToggle.emit && flashToggle.screenStaleFrames == 2u && flashToggle.probeStale &&
-              flashToggle.ttlFrames == qray::kDirtyLightTtlMajorFrames && flashExtent >= 9.0f,
-          "bright flash toggle keeps mode-2 invalidation and full extent (r=%.2f)", double(flashExtent));
-    CHECK(flashMove.emit && flashMove.screenStaleFrames == 1u && !flashMove.probeStale &&
-              flashMove.ttlFrames == qray::kDirtyLightTtlMinorFrames,
-          "bright light move keeps mode-2 short screen-stale recovery");
+    CheckDirtyDecision(ClassifyDirtyLightChange(10.0f, 10.0f, false, false), 0u, 0u, qray::kDirtyLightTtlMinorFrames,
+                       "bright muzzle-flash onset (10) uses mode-0 geometry freshness");
+    CheckDirtyDecision(ClassifyDirtyLightChange(28.0f, 28.0f, false, false), 0u, 0u, qray::kDirtyLightTtlMinorFrames,
+                       "bright muzzle-flash onset (28) uses mode-0 geometry freshness");
+    const float flash10OnsetExtent = ComputeDirtyLightHalfExtent(64.0f, 10.0f, false);
+    const float flash10ExtinctExtent = ComputeDirtyLightHalfExtent(64.0f, 10.0f, true);
+    CHECK(flash10ExtinctExtent > 8.5f && flash10ExtinctExtent <= 16.0f &&
+              flash10ExtinctExtent > flash10OnsetExtent,
+          "bright flash extinction expands half-extent (onset=%.2f extinct=%.2f)",
+          double(flash10OnsetExtent), double(flash10ExtinctExtent));
 
-    // 6. Smooth rounded-box dirty weight transitions continuously from 1 inside core+pad to 0 outside feather.
+    const DirtyLightDecision flashToggle = ClassifyDirtyLightChange(28.0f, 28.0f, false);
+    uint32_t ttl = flashToggle.ttlFrames;
+    uint32_t screenStale = flashToggle.screenStaleFrames;
+    uint32_t probeStale = flashToggle.probeStaleFrames;
+    uint32_t screenActive = 0u;
+    uint32_t probeActive = 0u;
+    for (uint32_t step = 0u; step < 8u && ttl > 0u; step++)
+    {
+        screenActive += (screenStale > 0u) ? 1u : 0u;
+        probeActive += (probeStale > 0u) ? 1u : 0u;
+        ttl--;
+        screenStale -= (screenStale > 0u) ? 1u : 0u;
+        probeStale -= (probeStale > 0u) ? 1u : 0u;
+    }
+    CHECK(screenActive == 2u && probeActive == qray::kDirtyLightTtlMajorFrames,
+          "screenStale lasts 2 frames and probeStale covers 8-frame TTL (screen=%u probe=%u)",
+          screenActive, probeActive);
+    CHECK(probeStale == 0u && screenStale == 0u && ttl == 0u, "stale counters decay to zero");
+}
+
+void TestDirtyLightPolicyFeatherWeight()
+{
     const float bmin[3] = { -1.0f, -1.0f, -1.0f };
     const float bmax[3] = { 1.0f, 1.0f, 1.0f };
     const float pCore[3] = { 1.10f, 0.0f, 0.0f };
@@ -618,10 +716,50 @@ void TestDirtyLightPolicyFlashesAndWeight()
           double(wCore), double(wMid), double(wOut));
 }
 
+void TestDirtyLightPolicyFlashesAndWeight()
+{
+    TestDirtyLightPolicyProjectilesAndFlashes();
+    TestDirtyLightPolicyOnsetAndDecay();
+    TestDirtyLightPolicyFeatherWeight();
+}
+
+void TestDirtyLightExtinctionAndRocketFlux()
+{
+    using qray::ClassifyDirtyLightChange;
+    using qray::ComputeDirtyLightHalfExtent;
+    using qray::DirtyLightDecision;
+
+    // Weak flying nail (power = 0.10): silent during spawn and flight, localized mode-0 flush on extinction.
+    const DirtyLightDecision nailOnset = ClassifyDirtyLightChange(0.10f, 0.10f, false, false, false);
+    const DirtyLightDecision nailMove = ClassifyDirtyLightChange(0.10f, 0.0f, true, false, false);
+    const DirtyLightDecision nailExt = ClassifyDirtyLightChange(0.10f, 0.10f, false, true, true);
+    const float nailExtent = ComputeDirtyLightHalfExtent(10.0f, 0.10f, true);
+    CHECK(!nailOnset.emit, "weak nail onset emits no dirty AABB");
+    CHECK(!nailMove.emit, "weak nail movement emits no dirty AABB");
+    CHECK(nailExt.emit && nailExt.screenStaleFrames == 0u &&
+              nailExt.probeStaleFrames == 0u && nailExt.ttlFrames == 4u,
+          "weak nail extinction emits localized mode-0 dirty AABB");
+    CHECK(nailExtent < 1.0f,
+          "weak nail extinction half-extent stays compact (r=%.2f)", double(nailExtent));
+
+    // Rocket explosion dlight (power = 10.0, reach = 64.0): onset stays mode-0, extinction gets full mode-2 flush.
+    const DirtyLightDecision rocketOnset = ClassifyDirtyLightChange(10.0f, 10.0f, false, false, false);
+    const DirtyLightDecision rocketExt = ClassifyDirtyLightChange(10.0f, 10.0f, false, true, true);
+    const float rocketExtent = ComputeDirtyLightHalfExtent(64.0f, 10.0f, true);
+    CHECK(rocketOnset.emit && rocketOnset.screenStaleFrames == 0u && rocketOnset.probeStaleFrames == 0u,
+          "rocket dlight onset stays mode-0 without screen-stale flush");
+    CHECK(rocketExt.emit && rocketExt.screenStaleFrames == 2u &&
+              rocketExt.probeStaleFrames == 8u && rocketExt.ttlFrames == 8u,
+          "rocket dlight extinction emits full mode-2 screen-stale flush");
+    CHECK(rocketExtent >= 8.5f,
+          "rocket dlight extinction keeps full half-extent (r=%.2f)", double(rocketExtent));
+}
+
 void TestDirtyLightPolicy()
 {
     TestDirtyLightPolicyTiers();
     TestDirtyLightPolicyFlashesAndWeight();
+    TestDirtyLightExtinctionAndRocketFlux();
 }
 
 void VerifyFlatUidTableLookups(const qray::FlatUidTable<4096u> &table, uint32_t gen, uint32_t count)
@@ -738,7 +876,7 @@ uint32_t CountAddedOrMovedDirtyLightEvents(const std::vector<SyntheticDirtyLight
         uint32_t prevIdx = 0u;
         if (!uidTable.Find(cur.uid, &prevIdx))
         {
-            if (qray::ClassifyDirtyLightChange(cur.power, cur.power, false).emit)
+            if (qray::ClassifyDirtyLightChange(cur.power, cur.power, false, false).emit)
             {
                 emittedEvents++;
             }
@@ -765,7 +903,7 @@ uint32_t CountRemovedDirtyLightEvents(const std::vector<SyntheticDirtyLight> &pr
     for (uint32_t i = 0u; i < uint32_t(prevLights.size()); ++i)
     {
         if (matched[i] == 0u &&
-            qray::ClassifyDirtyLightChange(prevLights[i].power, prevLights[i].power, false).emit)
+            qray::ClassifyDirtyLightChange(prevLights[i].power, prevLights[i].power, false, true).emit)
         {
             emittedEvents++;
         }
@@ -824,6 +962,7 @@ int main()
     TestFirstPersonIgnoredCompletely();
     TestIdleMonstersNeverOverInvalidate();
     TestMovingAndTeleportingDynamicModels();
+    TestTinyProjectilesIgnored();
     TestBrushMovers();
     TestRobustnessAndPriority();
     TestCachedLocalBoundsParity();

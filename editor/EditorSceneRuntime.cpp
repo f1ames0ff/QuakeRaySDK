@@ -1005,6 +1005,26 @@ void ApplyEditorFrameGeneration(QrInstance instance, const EditorRenderSettings 
     qrSetFrameGeneration(instance, &fgInfo);
 }
 
+void SyncEditorSubdivisionParams(QrInstance instance, const EditorRenderSettings &settings)
+{
+    if (instance == nullptr)
+    {
+        return;
+    }
+    QrSubdivisionParams subd = {};
+    subd.enabled = settings.subdEnabled ? QR_TRUE : QR_FALSE;
+    subd.scheme = (settings.subdScheme == 1)
+                      ? QR_SUBDIVISION_SCHEME_CATMULL_CLARK
+                      : QR_SUBDIVISION_SCHEME_LOOP;
+    subd.maxLevel = uint32_t(std::clamp(settings.subdLevel, 0, 2));
+    subd.creaseAngleDeg = std::clamp(settings.subdCreaseAngle, 0.0f, 180.0f);
+    subd.phongStrength = std::clamp(settings.subdPhong, 0.0f, 1.0f);
+    subd.bakedNormalBasis = settings.subdBakedNormals ? QR_TRUE : QR_FALSE;
+    subd.lodLevel2Distance = std::max(0.0f, settings.subdLodNear);
+    subd.lodLevel1Distance = std::max(subd.lodLevel2Distance, settings.subdLodFar);
+    qrSetSubdivisionParams(instance, &subd);
+}
+
 } // namespace
 
 void ApplyEditorResolutionParams(QrInstance instance, const EditorRenderSettings &settings,
@@ -1971,6 +1991,11 @@ EditorSceneRuntime::ForceRasterizedBatch EditorSceneRuntime::MakeForceRasterized
         params.textureOffsetU != 0.0f || params.textureOffsetV != 0.0f)
     {
         batch.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM;
+    }
+    if (params.subdMode == EditorSubdMode::Loop ||
+        params.subdMode == EditorSubdMode::CatmullClark)
+    {
+        batch.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_SUBDIVIDE;
     }
     return batch;
 }
@@ -3434,6 +3459,7 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
         return false;
     }
 
+    SyncEditorSubdivisionParams(instance, settings);
     materialBakes.BeginPass();
     m_forceRasterizedBatches.clear();
     overlayCache.InvalidateOverlayGeometryCaches();
@@ -3659,13 +3685,24 @@ struct SurfaceChangeProbe
     QrGeometryPassThroughType prevPassThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
 };
 
+bool HasSubdivisionParamsChanged(const EditorMaterialParams &prevParams,
+                                 const EditorMaterialParams &params)
+{
+    return params.subdMode != prevParams.subdMode ||
+           params.subdLevel != prevParams.subdLevel ||
+           params.subdCreaseAngle != prevParams.subdCreaseAngle ||
+           params.subdPhong != prevParams.subdPhong ||
+           params.subdBakedNormals != prevParams.subdBakedNormals;
+}
+
 bool IsSurfaceTier2Change(const SurfaceChangeProbe &probe, const EditorMaterialParams &prevParams,
                           const EditorMaterialParams &params)
 {
     if (probe.nextUploaded != probe.prevUploaded ||
         probe.nextCutoutBacking != probe.prevCutoutBacking ||
         BlasBucketOf(probe.nextPassThrough) != BlasBucketOf(probe.prevPassThrough) ||
-        probe.nextLiquid != probe.prevLiquid)
+        probe.nextLiquid != probe.prevLiquid ||
+        HasSubdivisionParamsChanged(prevParams, params))
     {
         return true;
     }
@@ -4903,6 +4940,7 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
             settings.hdrPaperWhiteNits
         };
         qrSetHdrDisplay(instance, &hdrInfo);
+        SyncEditorSubdivisionParams(instance, settings);
     }
 
     float toSun[3] = {};
@@ -7757,7 +7795,11 @@ void PopulateDynamicOverlayUploadInput(const EditorPreviewModelSection &sec,
     ovInput.surfaceLight = sec.surfaceLight;
     ovInput.colorScale = params.baseFactor;
     ovInput.alphaScale = (params.type == EditorMaterialType::Glass) ? params.transparency : 1.0f;
+    ovInput.emissiveScale =
+        params.emissiveEnabled ? std::max(0.0f, params.emissiveFactor) : 1.0f;
     ovInput.disabledStagesMask = params.disabledStagesMask;
+    ovInput.emissiveTextureOverride =
+        params.emissiveEnabled ? params.emissiveTexture : std::string();
     ovInput.baseTextureOverride = params.baseTexture;
     ovInput.alphaMatteMode = params.alphaMatteMode;
     ovInput.alphaMatteThreshold = params.alphaMatteThreshold;

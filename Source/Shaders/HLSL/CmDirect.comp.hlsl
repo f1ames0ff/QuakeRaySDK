@@ -31,6 +31,15 @@
 #define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_DIRECT)
 #define Q2_RNG_CELL_SELECT 200
 
+[[vk::constant_id(0)]] const uint directSpecMode = 2u;
+[[vk::constant_id(1)]] const uint directSpecAreaLights = 2u;
+[[vk::constant_id(2)]] const uint directSpecShadowMode = 2u;
+[[vk::constant_id(3)]] const uint directSpecHasSss = 1u;
+#define QR_DIRECT_SPEC_MODE        directSpecMode
+#define QR_DIRECT_SPEC_AREA_LIGHTS directSpecAreaLights
+#define QR_DIRECT_SPEC_SHADOW_MODE directSpecShadowMode
+#define QR_DIRECT_SPEC_HAS_SSS     directSpecHasSss
+
 // Direct lighting (Compute + inline RayQuery). Without ReSTIR this is the whole pass
 // (grid / cluster NEE plus a separate sun ray). With ReSTIR it is dispatch 2 of 2, after
 // CmDirectInitial.comp has written every pixel's initial+temporal reservoir to the
@@ -57,6 +66,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const uint shadowRayCount = q2DirectShadePixel(pix);
     if (shadowRayCount > 0u)
     {
-        rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, shadowRayCount);
+        rayStatsAddWave(RAY_STATS_CATEGORY_SHADOW_DIRECT, shadowRayCount);
     }
 }

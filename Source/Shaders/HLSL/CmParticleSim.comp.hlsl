@@ -372,7 +372,7 @@ void updateRestingOnStaticMovable(
         rayDesc.TMin      = 0.0;
         rayDesc.TMax      = sweepLen + rClear;
 
-        query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, globalUniform.rayCullMaskWorld, rayDesc);
+        query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, q2GetSecondaryNearCullMask(globalUniform.rayCullMaskWorld), rayDesc);
         while (query.Proceed())
         {
         }
@@ -395,7 +395,7 @@ void updateRestingOnStaticMovable(
 
     pos = newPos;
     const uint clusterOverride = inst.clusterOverride & 0xFFFFu;
-    const uint nextCluster = clusterOverride != 0u ? clusterOverride : g_staticVertices[vi.x].cluster;
+    const uint nextCluster = clusterOverride != 0u ? clusterOverride : (g_staticVertices[vi.x].cluster & 0xFFFFu);
     if (nextCluster != 0u)
     {
         cluster = nextCluster;
@@ -432,7 +432,7 @@ void updateRestingOnDynamic(
     rayDesc.TMin      = 0.0;
     rayDesc.TMax      = probeUp + rClear + probeDown;
 
-    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, globalUniform.rayCullMaskWorld, rayDesc);
+    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, q2GetSecondaryNearCullMask(globalUniform.rayCullMaskWorld), rayDesc);
     while (query.Proceed())
     {
     }
@@ -837,7 +837,7 @@ void advanceWithWorldCollision(
         rayDesc.TMin      = 0.0;
         rayDesc.TMax      = stepLen + rClear;
 
-        query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, globalUniform.rayCullMaskWorld, rayDesc);
+        query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, q2GetSecondaryNearCullMask(globalUniform.rayCullMaskWorld), rayDesc);
         while (query.Proceed())
         {
         }

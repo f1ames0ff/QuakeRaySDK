@@ -28,8 +28,9 @@ groupshared uint s_Histogram[HISTOGRAM_BINS];
 [numthreads(COMPUTE_LUM_HISTOGRAM_GROUP_SIZE_X, COMPUTE_LUM_HISTOGRAM_GROUP_SIZE_Y, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint linear_idx : SV_GroupIndex)
 {
-    const int2 ipos = int2(dispatchThreadID.xy);
     const int2 screenSize = int2(globalUniform.renderWidth, globalUniform.renderHeight);
+    const int stride = (screenSize.x >= 512 && screenSize.y >= 512) ? 2 : 1;
+    const int2 ipos = int2(dispatchThreadID.xy) * stride;
 
     const bool validThread = !any(ipos >= screenSize);
 

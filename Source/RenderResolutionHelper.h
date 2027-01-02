@@ -105,6 +105,21 @@ public:
     bool IsActiveUpscaleEnabled() const { return IsAmdFsrEnabled() || IsNvDlssActive(); }
 
     QrRenderUpscaleTechnique GetUpscaleTechnique() const { return upscaleTechnique; }
+    QrRenderResolutionMode   GetResolutionMode()   const { return resolutionMode; }
+
+    uint32_t GetPerformanceTier() const
+    {
+        switch (resolutionMode)
+        {
+        case QR_RENDER_RESOLUTION_MODE_PERFORMANCE:
+        case QR_RENDER_RESOLUTION_MODE_ULTRA_PERFORMANCE:
+            return 2u;
+        case QR_RENDER_RESOLUTION_MODE_BALANCED:
+            return 1u;
+        default:
+            return 0u;
+        }
+    }
 
     float GetAmdFsrSharpness()  const { return 1.0f; }
     float GetNvDlssSharpness()  const { return dlssSharpness; }

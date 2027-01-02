@@ -75,9 +75,9 @@
 
 #define Q2_RESTIR_MAX_OCC_HINTS         5u
 #define Q2_RESTIR_MAX_VIS_HINTS         5u
-#define Q2_RESTIR_VIS_UMBRA_WEIGHT      0.0002
+#define Q2_RESTIR_VIS_UMBRA_WEIGHT      0.002
 #define Q2_RESTIR_VIS_PENUMBRA_WEIGHT   0.30
-#define Q2_RESTIR_VIS_SCREEN_OCC_WEIGHT 0.008
+#define Q2_RESTIR_VIS_SCREEN_OCC_WEIGHT 0.05
 #define Q2_RESTIR_OCC_PREFIX_PROB       0.03
 #define Q2_RESTIR_TOP_SLOTS             8u
 #define Q2_RESTIR_TOP_SCAN_LIMIT        16u
@@ -148,9 +148,11 @@ uint q2RestirSlotIndex(const uint slot, const int2 pix, const uint2 resolution)
     return slot * (resolution.x * resolution.y) + q2RestirPixelIndex(pix, resolution);
 }
 
-int2 q2RestirSpatialOffset(const uint tap)
+int2 q2RestirSpatialOffset(const uint tap, const bool singleTap)
 {
-    const uint rotatedTap = (tap + ((globalUniform.frameId & 1u) * 2u)) & 3u;
+    const uint rotatedTap = singleTap
+        ? (globalUniform.frameId & 3u)
+        : ((tap + ((globalUniform.frameId & 1u) * 2u)) & 3u);
     if (rotatedTap == 0u)
     {
         return int2(Q2_RESTIR_SPATIAL_STEP, 0);
@@ -679,7 +681,7 @@ float q2RestirTargetPrecomp(const ShLightEncoded encoded, const Q2RestirShadePar
         return 0.0;
     }
 
-    float rawMass = (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+    float rawMass = (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
         ? q2RestirDtalGroupMemberMass(encoded, params)
         : q2LightSelectionMassGeomPrecomp(
               encoded, params.position, params.normal, params.normalGeom, params.allowBackFace,
@@ -689,7 +691,7 @@ float q2RestirTargetPrecomp(const ShLightEncoded encoded, const Q2RestirShadePar
     {
         return 0.0;
     }
-    if (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA && encoded.projector > 0.5)
+    if (QR_DIRECT_SPEC_AREA_LIGHTS >= 2u && encoded.lightType == LIGHT_TYPE_TEXTURED_AREA && encoded.projector > 0.5)
     {
         rawMass *= q2EvalProjectedAreaMaskGate(
             decodeAsTexturedAreaLight(encoded), q2DecodeLightReach(encoded), params);
@@ -758,7 +760,30 @@ bool q2RestirShouldUseAdaptiveNee(const int gridCell, const uint surfCluster)
     const uint maxAdaptiveLights = (globalUniform.neeLightSamples >= 2u)
         ? Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS_MULTI_NEE
         : Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS_SINGLE_NEE;
-    return fastCount <= maxAdaptiveLights;
+    if (fastCount <= maxAdaptiveLights)
+    {
+        return true;
+    }
+    if (fastCount <= 4u)
+    {
+        const uint perfTier = q2GetPerfTier();
+        if (perfTier == 1u && fastCount <= 2u)
+        {
+            return true;
+        }
+        if (perfTier >= 2u && fastCount <= 3u)
+        {
+            return true;
+        }
+        const uint base = q2LightGridOffsets[uint(Q2_LIGHT_GRID_HEADER_WORDS) + uint(gridCell)];
+        const uint cdf0 = (q2LightGridIds[base] >> 16u) & 0x3FFFu;
+        const uint totalCdf = (q2LightGridIds[base + fastCount - 1u] >> 16u) & 0x3FFFu;
+        const float rawFrac0 = float(cdf0) / float(max(totalCdf, 1u));
+        const float scoreFrac0 = (rawFrac0 - 0.25 / float(fastCount)) * (1.0 / 0.75);
+        const float minDominance = (perfTier >= 2u) ? 0.80 : ((perfTier == 1u) ? 0.88 : 0.96);
+        return scoreFrac0 >= minDominance;
+    }
+    return false;
 }
 
 bool q2RestirShouldUseAdaptiveNee(const int gridCell)
@@ -1138,8 +1163,15 @@ void q2RestirEnableScreenMarch(const int2 pix, const int2 regularPix, const Surf
 // (x + 2*y) % 5 with 55% fewer neighbor reads than a 3x3 block.
 void q2RestirGatherCardinalVisHints(const int2 historyPacked, const int2 fieldBoundsX,
                                     const bool isSplitSurface, const Surface matchSurf,
-                                    inout Q2RestirCandidateVisContext ctx)
+                                    inout Q2RestirCandidateVisContext ctx,
+                                    out ShRestirReservoir outFallbackRes,
+                                    out int2 outFallbackPix,
+                                    out bool outHasFallback)
 {
+    outFallbackRes = q2RestirMakeEmpty();
+    outFallbackPix = historyPacked;
+    outHasFallback = false;
+
     const uint2 resolution = q2RestirResolution();
     if (resolution.x == 0u || resolution.y == 0u)
     {
@@ -1204,6 +1236,20 @@ void q2RestirGatherCardinalVisHints(const int2 historyPacked, const int2 fieldBo
         uint nOccPrev = uint(LIGHT_INDEX_NONE);
         const ShRestirReservoir nRes = q2RestirLoadFinal(nPix, resolution, nOccPrev);
         q2RestirRecordPrevReservoirHints(nRes, nOccPrev, ctx);
+        if (!outHasFallback && q2RestirHasValidHistory(nRes) && q2RestirIsUsable(nRes))
+        {
+            const uint nPrevId = q2RestirLightId(nRes.lightIndex);
+            const uint nRemappedId = q2RestirRemapPrevLight(nPrevId);
+            if (nRemappedId != uint(LIGHT_INDEX_NONE))
+            {
+                ShRestirReservoir salvaged = nRes;
+                salvaged.lightIndex = q2RestirPackLightSample(nRemappedId, q2RestirSampleSeed16(nRes.lightIndex));
+                q2RestirClampSamples(salvaged, 4u);
+                outFallbackRes = salvaged;
+                outFallbackPix = nPix;
+                outHasFallback = true;
+            }
+        }
     }
 }
 
@@ -1304,13 +1350,16 @@ Q2RestirShadeParams q2RestirFetchPrevShadeParams(const int2 historyPacked, const
 // neighbor visibility/occlusion hints only on disocclusion / penumbra / M > 8 and reusing the
 // center load without duplicate fetches.
 bool q2RestirFetchTemporalHistoryEx(const int2 pix, const int2 regularPix, const Surface surf,
+                                    const Q2RestirShadeParams curParams,
                                     out ShRestirReservoir outHistory,
+                                    out Q2RestirShadeParams outPrevParams,
                                     out int2 outHistoryPacked,
                                     out bool outIsSplitSurface,
                                     out uint outSunHint,
                                     inout Q2RestirCandidateVisContext inoutVisCtx)
 {
     outHistory = q2RestirMakeEmpty();
+    outPrevParams = curParams;
     outHistoryPacked = pix;
     outIsSplitSurface = false;
     outSunHint = Q2_RESTIR_SUN_HINT_NONE;
@@ -1320,7 +1369,10 @@ bool q2RestirFetchTemporalHistoryEx(const int2 pix, const int2 regularPix, const
         globalUniform.frameId == 0u || globalUniform.restirParams.z != 0u)
     {
         const bool isSplitSurface = framebufThroughput_Sampled.Load(int3(pix, 0)).a > 0.5;
-        q2RestirEnableScreenMarch(pix, regularPix, surf, isSplitSurface, inoutVisCtx);
+        if (globalUniform.lightCount > 1u)
+        {
+            q2RestirEnableScreenMarch(pix, regularPix, surf, isSplitSurface, inoutVisCtx);
+        }
         return false;
     }
 
@@ -1368,7 +1420,10 @@ bool q2RestirFetchTemporalHistoryEx(const int2 pix, const int2 regularPix, const
 
     if (!reprojectionValid)
     {
-        q2RestirEnableScreenMarch(pix, regularPix, surf, isSplitSurface, inoutVisCtx);
+        if (globalUniform.lightCount > 1u)
+        {
+            q2RestirEnableScreenMarch(pix, regularPix, surf, isSplitSurface, inoutVisCtx);
+        }
         return false;
     }
 
@@ -1394,9 +1449,23 @@ bool q2RestirFetchTemporalHistoryEx(const int2 pix, const int2 regularPix, const
         ((surf.instCustomIndex & SURFACE_FLAG_MOVABLE) == (previousSurface.instCustomIndex & SURFACE_FLAG_MOVABLE)) &&
         q2RestirSurfaceMatches(previousSurface, matchSurf, isSplitSurface);
 
-    q2RestirEnableScreenMarch(pix, regularPix, surf, isSplitSurface, inoutVisCtx);
-    q2RestirGatherCardinalVisHints(
-        historyPacked, fieldBoundsX, isSplitSurface, matchSurf, inoutVisCtx);
+    ShRestirReservoir fallbackRes = q2RestirMakeEmpty();
+    int2 fallbackPix = historyPacked;
+    bool hasFallback = false;
+    const bool centerRemapValid =
+        centerSurfaceOk && q2RestirIsUsable(history) &&
+        (q2RestirRemapPrevLight(q2RestirLightId(history.lightIndex)) != uint(LIGHT_INDEX_NONE));
+    const bool skipExtraVisHints =
+        (globalUniform.lightCount <= 1u) ||
+        (q2GetPerfTier() >= 1u && centerRemapValid &&
+         centerOccPrev == uint(LIGHT_INDEX_NONE) && history.sampleCount >= 4u);
+    if (!skipExtraVisHints)
+    {
+        q2RestirEnableScreenMarch(pix, regularPix, surf, isSplitSurface, inoutVisCtx);
+        q2RestirGatherCardinalVisHints(
+            historyPacked, fieldBoundsX, isSplitSurface, matchSurf, inoutVisCtx,
+            fallbackRes, fallbackPix, hasFallback);
+    }
 
     if (centerSurfaceOk)
     {
@@ -1415,18 +1484,35 @@ bool q2RestirFetchTemporalHistoryEx(const int2 pix, const int2 regularPix, const
         const uint remappedId = q2RestirRemapPrevLight(prevLightId);
         if (remappedId == uint(LIGHT_INDEX_NONE))
         {
-            return false;
+            if (!hasFallback)
+            {
+                return false;
+            }
+            history = fallbackRes;
+            historyPacked = fallbackPix;
+            const uint fbId = q2RestirLightId(history.lightIndex);
+            outSunHint = q2RestirIsSun(fbId)
+                ? Q2_RESTIR_SUN_HINT_VISIBLE
+                : Q2_RESTIR_SUN_HINT_OTHER;
         }
-        history.lightIndex = q2RestirPackLightSample(remappedId, prevSeed16);
-        outSunHint = q2RestirIsSun(remappedId)
-            ? Q2_RESTIR_SUN_HINT_VISIBLE
-            : Q2_RESTIR_SUN_HINT_OTHER;
+        else
+        {
+            history.lightIndex = q2RestirPackLightSample(remappedId, prevSeed16);
+            outSunHint = q2RestirIsSun(remappedId)
+                ? Q2_RESTIR_SUN_HINT_VISIBLE
+                : Q2_RESTIR_SUN_HINT_OTHER;
+        }
     }
     else
     {
         outSunHint = Q2_RESTIR_SUN_HINT_OTHER;
     }
 
+    const float3 prevViewDir = isSplitSurface
+        ? surf.toViewerDir
+        : safeNormalize(globalUniform.cameraPositionPrev.xyz - previousSurface.position);
+    outPrevParams = q2MakeRestirShadeParamsFull(
+        previousSurface, prevMetallic, prevViewDir, curParams.cluster, curParams.allowBackFace);
     outHistoryPacked = historyPacked;
     outHistory = history;
     return true;
@@ -1442,17 +1528,9 @@ bool q2RestirFetchTemporalHistory(const int2 pix, const int2 regularPix, const S
     q2RestirInitScreenVisContext(pix, regularPix, surf, unusedVisCtx);
     int2 historyPacked = pix;
     bool isSplitSurface = false;
-    const bool ok = q2RestirFetchTemporalHistoryEx(
-        pix, regularPix, surf, outHistory, historyPacked, isSplitSurface, outSunHint, unusedVisCtx);
-    if (ok)
-    {
-        outPrevParams = q2RestirFetchPrevShadeParams(historyPacked, isSplitSurface, surf.toViewerDir, curParams);
-    }
-    else
-    {
-        outPrevParams = curParams;
-    }
-    return ok;
+    return q2RestirFetchTemporalHistoryEx(
+        pix, regularPix, surf, curParams, outHistory, outPrevParams, historyPacked, isSplitSurface,
+        outSunHint, unusedVisCtx);
 }
 
 uint q2SelectUint8(const uint4 lo, const uint4 hi, const uint idx)
@@ -1614,6 +1692,11 @@ Q2RestirCanonicalPrep q2RestirPrepareCanonical(const int gridCell, const Q2Resti
         prep.suffixStart = scanSlot;
         prep.topEndCdf = prevScanCdf;
 
+        const uint perfTier = q2GetPerfTier();
+        const uint maxMarches = (perfTier >= 2u) ? 0u : ((perfTier == 1u) ? 1u : 4u);
+        const bool skipScreenMarches =
+            (maxMarches == 0u) ||
+            (prep.topCount <= 1u && prep.gridInfo.fastCount <= prep.suffixStart && !prep.gridInfo.hasTail);
         uint marchesUsed = 0u;
         uint lastPosSlot = 0u;
         [unroll]
@@ -1621,9 +1704,10 @@ Q2RestirCanonicalPrep q2RestirPrepareCanonical(const int gridCell, const Q2Resti
         {
             if (b2 < prep.topCount && unocc[b2] > 0.0)
             {
-                if ((needsScreenCheckMask & (1u << b2)) != 0u &&
+                if (!skipScreenMarches &&
+                    (needsScreenCheckMask & (1u << b2)) != 0u &&
                     visCtx.screenMarchValid &&
-                    marchesUsed < 4u &&
+                    marchesUsed < maxMarches &&
                     unocc[b2] > bestKnownVisTarget * 0.35)
                 {
                     float3 repCenter;
@@ -2254,7 +2338,7 @@ Surface q2RestirFetchTapSurface(const int2 pix, out float outMetallic)
     s.roughness = mr.y;
     s.normalGeom = texelFetchNormalGeometry(pix);
     s.normal = texelFetchNormal(pix);
-    s.cluster = framebufQ2Cluster_Sampled.Load(int3(pix, 0)).r;
+    s.cluster = unpackQ2Cluster(framebufQ2Cluster_Sampled.Load(int3(pix, 0)).r);
     return s;
 }
 
@@ -2273,9 +2357,11 @@ void q2RestirSpatialReuse(inout ShRestirReservoir reservoir, const uint seed, co
     const bool isSplitSurface = framebufThroughput_Sampled.Load(int3(pix, 0)).a > 0.5;
     const int2 maxPixel = int2(resolution) - int2(1, 1);
 
-    for (uint tap = 0u; tap < Q2_RESTIR_SPATIAL_TAPS; tap++)
+    const bool singleTap = (q2GetPerfTier() >= 1u);
+    const uint numTaps = singleTap ? 1u : Q2_RESTIR_SPATIAL_TAPS;
+    for (uint tap = 0u; tap < numTaps; tap++)
     {
-        const int2 offset = q2RestirSpatialOffset(tap);
+        const int2 offset = q2RestirSpatialOffset(tap, singleTap);
         const int2 tapPacked = clamp(regularPix + offset, int2(0, 0), maxPixel);
 
         if (all(tapPacked == pix) || isSkyPix(tapPacked))

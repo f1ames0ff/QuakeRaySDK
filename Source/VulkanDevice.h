@@ -63,6 +63,7 @@
 #include "RayStats.h"
 #include "CpuFrameProfiler.h"
 #include "ScreenLiquids.h"
+#include "SubdivisionCache.h"
 #include "RHI/RhiGpuParticlePass.h"
 #include "RHI/RhiSurfaceStainPass.h"
 
@@ -127,6 +128,8 @@ public:
     void GetSmokeWindDirection(QrFloat3D *pDirection) const;
     void SetSmokeRenderMode(QrSmokeRenderMode mode);
     void GetSmokeRenderMode(QrSmokeRenderMode *pMode) const;
+    void SetSubdivisionParams(const QrSubdivisionParams *pParams);
+    void GetSubdivisionParams(QrSubdivisionParams *pParams) const;
 
     void UploadGeometry(const QrGeometryUploadInfo *pUploadInfo);
     void UpdateGeometryTransform(const QrUpdateTransformInfo *pUpdateInfo);
@@ -308,10 +311,45 @@ private:
 
     void LockSpatialFrame();
     void RecordHostWorldUp(const QrFloat3D &worldUp);
+    struct InstancedMissScratch;
+    void UpdateSubdCameraAndPrune(const float view[16]);
+    bool TryUploadDynamicSubdividedCpuFallback(const QrGeometryUploadInfo &info);
+    std::shared_ptr<const SubdStencilTable> SelectDynamicSubdTable(
+        uint32_t frameIndex,
+        const QrGeometryUploadInfo &info,
+        const QrVertex *coarseQrPtr,
+        SubdBuildConfig &buildCfg);
+    bool TryReserveInstancedCacheMiss(uint32_t frameIndex,
+                                      const QrGeometryUploadInfo &uploadInfo,
+                                      uint64_t effectiveMeshKey,
+                                      bool wantsSubd,
+                                      InstancedMissScratch &scratch);
+    void UploadDynamicGeometryPath(const QrGeometryUploadInfo *uploadInfo,
+                                   QrGeometryUploadInfo &converted,
+                                   std::vector<QrVertex> &convertedVertices,
+                                   const struct DynamicGeometryBounds &dynBounds);
+    void TrySubdivideRasterizedUpload(const QrRasterizedGeometryUploadInfo *&pUploadInfo,
+                                      QrRasterizedGeometryUploadInfo &converted,
+                                      std::vector<QrVertex> &coarseScratch,
+                                      std::vector<QrVertex> &subdVerts,
+                                      std::shared_ptr<const SubdStencilTable> &outTable);
     bool TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding);
     void UploadDynamicGeometryPrepared(const QrGeometryUploadInfo &info,
                                        const struct DynamicGeometryBounds &bounds,
                                        bool waterNormalsPreSmoothed);
+    bool TryUploadDynamicSubdivided(const QrGeometryUploadInfo &info,
+                                    const struct DynamicGeometryBounds &dynBounds);
+    bool PrepareCpuSubdividedGeometry(const QrGeometryUploadInfo &info,
+                                      QrGeometryUploadInfo &outInfo,
+                                      std::vector<QrVertex> &outVertices,
+                                      std::vector<uint32_t> &outIndices);
+    bool ResolveSubdUploadSettings(const QrGeometryUploadInfo &info,
+                                   const float localMin[3],
+                                   const float localMax[3],
+                                   bool localInit,
+                                   SubdBuildConfig &outBuildCfg,
+                                   SubdEvalOptions &outEvalOpts);
+    QrSubdivisionParams GetSubdivisionParamsSnapshot() const;
     void NotifyGpuParticlesStaticSceneChanged();
     QrSmokeRenderMode CopyFogAndSmokeSnapshot(ShGlobalUniform *gu,
                                               std::array<QrFogVolume, QR_MAX_FOG_VOLUMES> &outFogVolumes,
@@ -556,6 +594,21 @@ private:
 
     mutable std::mutex                      screenLiquidsMutex;
     ScreenLiquids                           screenLiquids;
+
+    mutable std::mutex                      subdParamsMutex;
+    QrSubdivisionParams                     subdParams = {
+        QR_TRUE,
+        QR_SUBDIVISION_SCHEME_LOOP,
+        2u,
+        45.0f,
+        0.25f,
+        QR_FALSE,
+        8.0f,
+        22.0f,
+    };
+    bool                                    hasPrevCameraPos = false;
+    float                                   prevCameraPos[3] = {};
+    SubdivisionCache                        subdCache;
 
     bool                                    rayCullBackFacingTriangles;
     bool                                    allowGeometryWithSkyFlag;

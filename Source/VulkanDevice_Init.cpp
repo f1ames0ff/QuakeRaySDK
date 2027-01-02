@@ -1414,6 +1414,54 @@ void VulkanDevice::CreateInstance(const QrInstanceCreateInfo &info,
     }
 }
 
+namespace
+{
+void AppendRequiredHostExtensions(std::vector<const char *> &deviceExtensions,
+                                  const QrayGpuRequirements &gpuRequirements)
+{
+    for (uint32_t i = 0; i < gpuRequirements.requiredDeviceExtensions.count; ++i)
+    {
+        const char *required = gpuRequirements.requiredDeviceExtensions.pData[i];
+        const bool alreadyAdded = std::find_if(
+            deviceExtensions.begin(), deviceExtensions.end(),
+            [required](const char *extension) { return std::strcmp(extension, required) == 0; }) !=
+            deviceExtensions.end();
+        if (!alreadyAdded)
+        {
+            deviceExtensions.push_back(required);
+        }
+    }
+}
+
+#ifdef NVRHI_VULKAN_OMM_PATCHED
+void EnableOpacityMicromapIfSupported(bool physSupportsOmm,
+                                      const std::vector<VkExtensionProperties> &supportedDeviceExtensions,
+                                      VkPhysicalDeviceOpacityMicromapFeaturesEXT &outFeatures,
+                                      void *&pNextHead,
+                                      std::vector<const char *> &deviceExtensions)
+{
+    if (!physSupportsOmm)
+    {
+        return;
+    }
+    const bool ommInSupported = std::any_of(
+        supportedDeviceExtensions.cbegin(), supportedDeviceExtensions.cend(),
+        [](const VkExtensionProperties &ext) {
+            return std::strcmp(ext.extensionName, VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) == 0;
+        });
+    if (!ommInSupported)
+    {
+        return;
+    }
+    outFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT;
+    outFeatures.micromap = VK_TRUE;
+    outFeatures.pNext = pNextHead;
+    pNextHead = &outFeatures;
+    deviceExtensions.push_back(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
+}
+#endif
+} // namespace
+
 void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
 {
     VkPhysicalDeviceFeatures features = {};
@@ -1680,16 +1728,7 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
     }
 #endif
 
-    for (uint32_t i = 0; i < gpuRequirements.requiredDeviceExtensions.count; ++i)
-    {
-        const char *required = gpuRequirements.requiredDeviceExtensions.pData[i];
-        if (std::find_if(deviceExtensions.begin(), deviceExtensions.end(), [required](const char *extension) {
-                return std::strcmp(extension, required) == 0;
-            }) == deviceExtensions.end())
-        {
-            deviceExtensions.push_back(required);
-        }
-    }
+    AppendRequiredHostExtensions(deviceExtensions, gpuRequirements);
 
     // FSR 4 / FG 4 (ML) optional features: enabled whenever supported, the FFX providers can only
     // use what the VkDevice was created with.
@@ -1697,6 +1736,12 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
     EnableMlDeviceFeatures(physDevice->Get(), supportedDeviceExtensions, vulkan12Features, vulkan13Features,
                            &physicalDeviceFeatures2.pNext, deviceExtensions, mlFeatures);
     Print(DescribeMlDeviceFeatures(mlFeatures).c_str());
+
+#ifdef NVRHI_VULKAN_OMM_PATCHED
+    VkPhysicalDeviceOpacityMicromapFeaturesEXT opacityMicromapFeatures{};
+    EnableOpacityMicromapIfSupported(physDevice->SupportsOpacityMicromap(), supportedDeviceExtensions,
+                                     opacityMicromapFeatures, physicalDeviceFeatures2.pNext, deviceExtensions);
+#endif
 
     enabledDeviceExtensions.clear();
     for (const char *n : deviceExtensions)

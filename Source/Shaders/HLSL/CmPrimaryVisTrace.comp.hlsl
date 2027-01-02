@@ -112,8 +112,7 @@ void main(
     const bool sceneAlwaysComplex =
         ((globalUniform.sceneFeatureParams.x &
           (SCENE_FEATURE_HAS_FOG_VOLUMES |
-           SCENE_FEATURE_HAS_SURFACE_STAINS |
-           SCENE_FEATURE_HAS_LIQUID_WAVES)) != 0u) ||
+           SCENE_FEATURE_HAS_SURFACE_STAINS)) != 0u) ||
         (globalUniform.cameraMediaType != MEDIA_TYPE_VACUUM);
 
     if (groupIndex == 0u)

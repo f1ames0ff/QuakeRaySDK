@@ -1,6 +1,13 @@
 # Format: 1
 # Toolchain: dxc libdxcompiler.so: 1.9(dev;5049-d72f75ee); spirv-dis SPIRV-Tools v2025.4 v2025.4-0-g7f2d9ee9
+=== block pushconstant
+
+[0] offset 0 uint32
 === builtin GlobalInvocationId
+v3(int32)
+=== builtin LocalInvocationId
+v3(int32)
+=== builtin WorkgroupId
 v3(int32)
 === capability ImageQuery
 declared
@@ -13,6 +20,18 @@ UniformConstant
 === descriptor set 0 binding 1
 image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 1: storage class
+UniformConstant
+=== descriptor set 0 binding 2
+image:2D:0:0:0:2:Rgba16f
+=== descriptor set 0 binding 2: storage class
+UniformConstant
+=== descriptor set 0 binding 3
+image:2D:0:0:0:2:Rgba16f
+=== descriptor set 0 binding 3: storage class
+UniformConstant
+=== descriptor set 0 binding 4
+image:2D:0:0:0:2:Rgba16f
+=== descriptor set 0 binding 4: storage class
 UniformConstant
 === entry point
 GLCompute main

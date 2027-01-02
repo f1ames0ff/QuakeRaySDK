@@ -2475,6 +2475,121 @@ void CheckHdrDistortionAndReactiveMask(nvrhi::IDevice *device, const std::string
     Require(maxVmDelta > 0.002f, "viewmodel-scale heat haze refracts HDR scene");
 }
 
+void ProjectWorldToPixel(const TestCameraTransforms &cam, const float pos[3],
+                         uint32_t &outX, uint32_t &outY)
+{
+    const float p4[4] = { pos[0], pos[1], pos[2], 1.0f };
+    const auto v4 = MulMat4Vec4(cam.view.data(), p4);
+    const auto c4 = MulMat4Vec4(cam.projection.data(), v4.data());
+    Require(c4[3] > 1e-4f, "projected point in front of camera");
+    const float uvX = (c4[0] / c4[3]) * 0.5f + 0.5f;
+    const float uvY = (c4[1] / c4[3]) * 0.5f + 0.5f;
+    outX = uint32_t(std::clamp(uvX * float(DistortionProbe::W), 0.0f, float(DistortionProbe::W - 1u)));
+    outY = uint32_t(std::clamp(uvY * float(DistortionProbe::H), 0.0f, float(DistortionProbe::H - 1u)));
+}
+
+void CheckTiltedHeatCylinderDistortion(nvrhi::IDevice *device, const std::string &shaders)
+{
+    DistortionProbe probe(device, shaders);
+    const TestCameraTransforms cam = BuildTestCamera(0.0f);
+    ShGlobalUniform gu{};
+    std::memcpy(gu.view, cam.view.data(), sizeof(gu.view));
+    std::memcpy(gu.invView, cam.invView.data(), sizeof(gu.invView));
+    std::memcpy(gu.projection, cam.projection.data(), sizeof(gu.projection));
+    std::memcpy(gu.invProjection, cam.invProjection.data(), sizeof(gu.invProjection));
+    gu.renderWidth = static_cast<float>(DistortionProbe::W);
+    gu.renderHeight = static_cast<float>(DistortionProbe::H);
+    gu.rayLength = 1000.0f;
+    gu.time = 0.5f;
+    gu.worldUpVector[1] = 1.0f;
+
+    std::vector<float> depths = Image(DistortionProbe::W, DistortionProbe::H, 10.0f);
+    std::vector<float> surfaces = Image(DistortionProbe::W, DistortionProbe::H, 0.0f);
+    std::vector<float> hdr = Image(DistortionProbe::W, DistortionProbe::H, 0.25f);
+    for (uint32_t y = 0; y < DistortionProbe::H; y++)
+    {
+        for (uint32_t x = 0; x < DistortionProbe::W; x++)
+        {
+            const size_t p = (size_t(y) * DistortionProbe::W + x) * 4u;
+            hdr[p] = 0.1f + 0.8f * (float(x) / float(DistortionProbe::W));
+            hdr[p + 1] = 0.1f + 0.8f * (float(y) / float(DistortionProbe::H));
+            hdr[p + 2] = 0.2f;
+        }
+    }
+
+    const float kInvSqrt2 = 0.70710678f;
+    const float base[3] = { 0.0f, 0.0f, -5.0f };
+    const float axis[3] = { kInvSqrt2, kInvSqrt2, 0.0f };
+    const float radius = 0.35f;
+    const float height = 2.8f;
+
+    const std::vector<GpuDistortionPrimitiveTest> tiltedPrims = {
+        { { base[0], base[1], base[2], radius }, { axis[0], axis[1], axis[2], height },
+          { 3.0f, 1.5f, 1.0f, 0.5f }, { 0.0f, 0.0f, 1.0f, 0.3f } },
+    };
+    const DistortionParamsTest params{
+        { 64.0f, 64.0f, 32.0f, 32.0f },
+        { 18.0f, 1.0f, 0.0f, 0.0f },
+        { 0.0f, 0.0f, 0.0f, 0.0f },
+        { 1u, 1u, 0u, 0u },
+    };
+
+    probe.Run(gu, params, tiltedPrims, depths, surfaces, hdr);
+    const auto outHdr = ReadTextureRGBA(device, probe.outHdrTex);
+    const auto reactive = ReadTextureR8(device, probe.reactiveTex);
+
+    const float midPt[3] = { base[0] + axis[0] * (0.40f * height),
+                             base[1] + axis[1] * (0.40f * height), base[2] };
+    const float behindPt[3] = { base[0] - axis[0] * 0.45f, base[1] - axis[1] * 0.45f, base[2] };
+    const float upOffAxisPt[3] = { base[0], base[1] + 1.8f, base[2] };
+    const float beyondTipPt[3] = { base[0] + axis[0] * (height + 0.5f),
+                                   base[1] + axis[1] * (height + 0.5f), base[2] };
+
+    uint32_t mx = 0, my = 0, bx = 0, by = 0, ux = 0, uy = 0, tx = 0, ty = 0;
+    ProjectWorldToPixel(cam, midPt, mx, my);
+    ProjectWorldToPixel(cam, behindPt, bx, by);
+    ProjectWorldToPixel(cam, upOffAxisPt, ux, uy);
+    ProjectWorldToPixel(cam, beyondTipPt, tx, ty);
+
+    float maxMidReactive = 0.0f;
+    float maxMidDelta = 0.0f;
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            const uint32_t px = uint32_t(std::clamp(int(mx) + dx, 0, int(DistortionProbe::W) - 1));
+            const uint32_t py = uint32_t(std::clamp(int(my) + dy, 0, int(DistortionProbe::H) - 1));
+            const size_t idx = size_t(py) * DistortionProbe::W + px;
+            maxMidReactive = std::max(maxMidReactive, reactive[idx]);
+            maxMidDelta = std::max(maxMidDelta, std::abs(outHdr[idx * 4u] - hdr[idx * 4u]));
+        }
+    }
+    Require(maxMidReactive > 0.05f && maxMidDelta > 0.002f,
+            "tilted heat cylinder distorts along its oriented axis");
+    Require(reactive[size_t(by) * DistortionProbe::W + bx] == 0.0f,
+            "tilted heat cylinder has no distortion behind its base cap");
+    Require(reactive[size_t(uy) * DistortionProbe::W + ux] == 0.0f,
+            "tilted heat cylinder does not follow worldUp off its axis");
+    Require(reactive[size_t(ty) * DistortionProbe::W + tx] == 0.0f,
+            "tilted heat cylinder has no distortion beyond its end cap");
+
+    const std::vector<GpuDistortionPrimitiveTest> axialPrims = {
+        { { 0.0f, 0.0f, -3.0f, 0.5f }, { 0.0f, 0.0f, -1.0f, 3.0f },
+          { 3.0f, 1.5f, 1.0f, 0.5f }, { 0.0f, 0.0f, 1.0f, 0.7f } },
+    };
+    probe.Run(gu, params, axialPrims, depths, surfaces, hdr);
+    const auto axialReactive = ReadTextureR8(device, probe.reactiveTex);
+    float maxAxialReactive = 0.0f;
+    for (uint32_t py = 30u; py <= 34u; py++)
+    {
+        for (uint32_t px = 30u; px <= 34u; px++)
+        {
+            maxAxialReactive = std::max(maxAxialReactive, axialReactive[size_t(py) * DistortionProbe::W + px]);
+        }
+    }
+    Require(maxAxialReactive > 0.05f, "heat cylinder distorts along axial view rays");
+}
+
 struct MotionBlurExtraInputs
 {
     const std::vector<uint16_t> *throughputHalf = nullptr;
@@ -2816,8 +2931,10 @@ nvrhi::Format MapFbVkFormat(VkFormat fmt)
     case VK_FORMAT_R32G32B32A32_SFLOAT: return nvrhi::Format::RGBA32_FLOAT;
     case VK_FORMAT_R32G32B32A32_UINT: return nvrhi::Format::RGBA32_UINT;
     case VK_FORMAT_R32G32_SFLOAT: return nvrhi::Format::RG32_FLOAT;
+    case VK_FORMAT_R32G32_UINT: return nvrhi::Format::RG32_UINT;
     case VK_FORMAT_R32_SFLOAT: return nvrhi::Format::R32_FLOAT;
     case VK_FORMAT_R32_UINT: return nvrhi::Format::R32_UINT;
+    case VK_FORMAT_R16_UINT: return nvrhi::Format::R16_UINT;
     case VK_FORMAT_R8G8B8A8_UNORM: return nvrhi::Format::RGBA8_UNORM;
     default: Require(false, "unsupported framebuffer VkFormat"); return nvrhi::Format::UNKNOWN;
     }
@@ -3683,7 +3800,7 @@ public:
         cmd->open();
         cmd->writeTexture(finalTex, 0, 0, packedFinal.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(emisTex, 0, 0, packedEmis.data(), size_t(W) * 4u * sizeof(uint16_t));
-        cmd->writeTexture(reflRefrTex, 0, 0, zeroUint.data(), size_t(W) * 4u * sizeof(uint32_t));
+        cmd->writeTexture(reflRefrTex, 0, 0, zeroUint.data(), size_t(W) * 2u * sizeof(uint32_t));
         cmd->writeTexture(throughputTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(godRaysTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(glassTex, 0, 0, glassHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
@@ -4518,6 +4635,7 @@ int main(int argc, char **argv)
             CheckMultiLampBrightRoomEmissionAndBloom(device, argv[1]);
             CheckTaauHistoryReset(device, argv[1]);
             CheckHdrDistortionAndReactiveMask(device, argv[1]);
+            CheckTiltedHeatCylinderDistortion(device, argv[1]);
             CheckPerObjectMotionBlur(device, argv[1]);
             CheckMotionBlurMirrorAndWeaponGuard(device, argv[1]);
         }

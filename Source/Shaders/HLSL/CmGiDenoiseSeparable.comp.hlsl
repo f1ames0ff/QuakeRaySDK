@@ -44,11 +44,13 @@ struct GiDenoisePush
 [[vk::binding(18, DESC_SET_GI_DENOISE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_outDiffuseShB;
 [[vk::binding(19, DESC_SET_GI_DENOISE), vk::image_format("rg16f")]]   RWTexture2D<float4> g_outDiffuseMeta;
 
+#define GI_DENOISE_GROUP_DIM 8
 #define GI_DENOISE_GROUP_THREADS 64
 #define GI_DENOISE_RADIUS 3
-#define GI_DENOISE_TILE (GI_DENOISE_GROUP_THREADS + 2 * GI_DENOISE_RADIUS)
+#define GI_DENOISE_MAJOR (GI_DENOISE_GROUP_DIM + 2 * GI_DENOISE_RADIUS)
+#define GI_DENOISE_TILE (GI_DENOISE_MAJOR * GI_DENOISE_GROUP_DIM)
 
-// Total LDS per group: 70 * (4 * 8B + 2 * 4B + 12B) = 3640 bytes (< 4 KiB).
+// Coalesced 2D tile (14x8 for horizontal, 8x14 for vertical) = 112 texels (< 6 KiB LDS).
 groupshared uint2 s_shR[GI_DENOISE_TILE];
 groupshared uint2 s_shG[GI_DENOISE_TILE];
 groupshared uint2 s_shB[GI_DENOISE_TILE];
@@ -90,8 +92,8 @@ float4 unpackHalf4(const uint2 p)
         f16tof32(p.y >> 16u));
 }
 
-[numthreads(GI_DENOISE_GROUP_THREADS, 1, 1)]
-void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
+[numthreads(GI_DENOISE_GROUP_DIM, GI_DENOISE_GROUP_DIM, 1)]
+void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID, uint groupIndex : SV_GroupIndex)
 {
     const int width = int(globalUniform.renderWidth);
     const int height = int(globalUniform.renderHeight);
@@ -104,18 +106,22 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     const int2 gridDim = q2FgGridDim(width, height, step);
     const int axis = (g_giDenoisePush.passAxis & 1u) != 0u ? 1 : 0;
     const int stride = max(int(g_giDenoisePush.passAxis >> 1u), 1);
-    const int tid = int(groupThreadID.x);
+    const int tid = int(groupIndex);
+    const int tileW = (axis == 0) ? GI_DENOISE_MAJOR : GI_DENOISE_GROUP_DIM;
+    const int slotStep = (axis == 0) ? 1 : GI_DENOISE_GROUP_DIM;
 
     const uint blockIdx = groupID.x / uint(stride);
     const uint lanePhase = groupID.x % uint(stride);
-    const int base1D = int(blockIdx * GI_DENOISE_GROUP_THREADS) * stride + int(lanePhase);
+    const int base1D = int(blockIdx * GI_DENOISE_GROUP_DIM) * stride + int(lanePhase);
+    const int baseOther = int(groupID.y * GI_DENOISE_GROUP_DIM);
 
     for (int slot = tid; slot < GI_DENOISE_TILE; slot += GI_DENOISE_GROUP_THREADS)
     {
-        const int coord1D = base1D + (slot - GI_DENOISE_RADIUS) * stride;
+        const int localY = slot / tileW;
+        const int localX = slot - localY * tileW;
         const int2 rawFg = (axis == 0)
-            ? int2(coord1D, int(groupID.y))
-            : int2(int(groupID.y), coord1D);
+            ? int2(base1D + (localX - GI_DENOISE_RADIUS) * stride, baseOther + localY)
+            : int2(baseOther + localX, base1D + (localY - GI_DENOISE_RADIUS) * stride);
         const int2 fg = clamp(rawFg, int2(0, 0), max(gridDim - int2(1, 1), int2(0, 0)));
         const bool inGrid = rawFg.x >= 0 && rawFg.y >= 0 && rawFg.x < gridDim.x && rawFg.y < gridDim.y;
 
@@ -158,16 +164,19 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
 
     GroupMemoryBarrierWithGroupSync();
 
-    const int out1D = base1D + tid * stride;
+    const int localOutX = int(groupThreadID.x);
+    const int localOutY = int(groupThreadID.y);
     const int2 fgCoord = (axis == 0)
-        ? int2(out1D, int(groupID.y))
-        : int2(int(groupID.y), out1D);
+        ? int2(base1D + localOutX * stride, baseOther + localOutY)
+        : int2(baseOther + localOutX, base1D + localOutY * stride);
     if (fgCoord.x < 0 || fgCoord.y < 0 || fgCoord.x >= gridDim.x || fgCoord.y >= gridDim.y)
     {
         return;
     }
 
-    const int cSlot = tid + GI_DENOISE_RADIUS;
+    const int cSlot = (axis == 0)
+        ? (localOutY * GI_DENOISE_MAJOR + localOutX + GI_DENOISE_RADIUS)
+        : ((localOutY + GI_DENOISE_RADIUS) * GI_DENOISE_GROUP_DIM + localOutX);
     const float4 cShR = unpackHalf4(s_shR[cSlot]);
     const float4 cShG = unpackHalf4(s_shG[cSlot]);
     const float4 cShB = unpackHalf4(s_shB[cSlot]);
@@ -207,7 +216,10 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     const float sigmaDiff = lerp(1.5, 3.0, saturate(diffHitC / 2.5));
     const float negInv2Sigma2 = -0.5 / (sigmaDiff * sigmaDiff);
     const float lumaC = giDcLuma(cShR, cShG, cShB);
-    const float sunAllowance = max(globalUniform.sunBounce.z, 0.0) * (Q2_FG_SH_C0 * Q2_FG_SH_NORM_FACTOR * 0.88622693 * 0.45);
+    const float activeSunBounce = (globalUniform.directionalLightExists != 0u)
+        ? max(globalUniform.sunBounce.z, 0.0)
+        : 0.0;
+    const float sunAllowance = activeSunBounce * (Q2_FG_SH_C0 * Q2_FG_SH_NORM_FACTOR * 0.88622693 * 0.45);
 
     float4 neighShR = (float4)0.0;
     float4 neighShG = (float4)0.0;
@@ -222,7 +234,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         {
             continue;
         }
-        const int jSlot = cSlot + r;
+        const int jSlot = cSlot + r * slotStep;
         const float2 jMeta = unpackHalf2(s_meta[jSlot]);
         if (jMeta.y < 0.5)
         {

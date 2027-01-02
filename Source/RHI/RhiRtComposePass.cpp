@@ -69,7 +69,9 @@ const char *const INTERLEAVE_SHADER_FILE_NAME = "CmQ2Interleave.comp.spv";
 const char *const HISTOGRAM_SHADER_FILE_NAME = "CmLuminanceHistogram.comp.spv";
 const char *const AVERAGE_SHADER_FILE_NAME = "CmLuminanceAvg.comp.spv";
 const char *const CHECKERBOARD_SHADER_FILE_NAME = "CmCheckerboard.comp.spv";
+const char *const CHECKERBOARD_TILES_SHADER_FILE_NAME = "CmCheckerboardTiles.comp.spv";
 const char *const PREPARE_HDR_SHADER_FILE_NAME = "CmPrepareHdr.comp.spv";
+const char *const PREPARE_HDR_FINAL_SHADER_FILE_NAME = "CmPrepareHdrFinal.comp.spv";
 const char *const GLASS_BLUR_SHADER_FILE_NAME = "CmGlassBlur.comp.spv";
 const char *const SSS_BLUR_SHADER_FILE_NAME = "CmQ2SssBlur.comp.spv";
 const char *const PREPARE_FINAL_SHADER_FILE_NAME = "CmPrepareFinal.comp.spv";
@@ -96,6 +98,7 @@ constexpr uint32_t COMPOSE_STRATA_SIZE = 3;
 constexpr uint32_t COMPOSE_ITERATION_PUSH_SIZE = 4;
 
 constexpr uint32_t COMPOSE_OPTICAL_CONTROL_PUSH_SIZE = 64;
+constexpr uint32_t PREPARE_HDR_FINAL_PUSH_SIZE = 16;
 
 constexpr uint32_t COMPOSE_BLOOM_RESULT_BINDING = 500;
 constexpr uint32_t COMPOSE_OPTICAL_SAMPLER_BINDING = 502;
@@ -163,7 +166,7 @@ struct ComposeImage
 // the three are part of the union so the per-list announcement below names their resting state and
 // the restore lists return the ones this module moves to it. The god-rays module owns their
 // contents and has to leave them in GENERAL (see the class comment).
-constexpr uint32_t COMPOSE_IMAGE_COUNT = 98;
+constexpr uint32_t COMPOSE_IMAGE_COUNT = 97;
 constexpr ComposeImage COMPOSE_IMAGES[COMPOSE_IMAGE_COUNT] =
 {
     { FB_IMAGE_INDEX_ALBEDO,                ComposeImageSize::Render }, //   0  framebufAlbedo           (adapter/gradient-reproj/atrous/PF)
@@ -175,7 +178,6 @@ constexpr ComposeImage COMPOSE_IMAGES[COMPOSE_IMAGE_COUNT] =
     { FB_IMAGE_INDEX_NORMAL_GEOMETRY_PREV,  ComposeImageSize::Render }, //   6  framebufNormalGeometry_Prev
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS,    ComposeImageSize::Render }, //   7  framebufMetallicRoughness (reproj UAV, adapter/temporal/atrous SRV)
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS_PREV, ComposeImageSize::Render }, // 8 framebufMetallicRoughness_Prev
-    { FB_IMAGE_INDEX_DEPTH_WORLD,           ComposeImageSize::Render }, //   9  framebufDepthWorld       (final SRV)
     { FB_IMAGE_INDEX_DEPTH_GRAD,            ComposeImageSize::Render }, //  11  framebufDepthGrad        (temporal/atrousLF/atrous SRV)
     { FB_IMAGE_INDEX_MOTION,                ComposeImageSize::Render }, //  13  framebufMotion           (reproj/gradientImg/temporal/final SRV)
     { FB_IMAGE_INDEX_UNFILTERED_DIRECT,     ComposeImageSize::Render }, //  14  framebufUnfilteredDirect  (adapter/final SRV)
@@ -266,8 +268,8 @@ constexpr ComposeImage COMPOSE_IMAGES[COMPOSE_IMAGE_COUNT] =
     { FB_IMAGE_INDEX_Q2_SSS_TEMP,                ComposeImageSize::Render }, // 134  framebufQ2SssTemp (sssBlur UAV)
 };
 
-static_assert(COMPOSE_IMAGE_COUNT == 98,
-              "the per-slot image arrays of RhiRtComposePass.h are sized 98 (COMPOSE_IMAGES)");
+static_assert(COMPOSE_IMAGE_COUNT == 97,
+              "the per-slot image arrays of RhiRtComposePass.h are sized 97 (COMPOSE_IMAGES)");
 
 // One item of a pass's set 0: the engine image, the binding kind and whether the item is a sampler
 // (only the TAAU history carries one). 'isUAV' selects both the layout item and the set item type;
@@ -392,7 +394,7 @@ constexpr ComposeBinding GRADIENT_ATROUS_BINDINGS[GRADIENT_ATROUS_BINDING_COUNT]
 
 // CmQ2Temporal: 10 storage images and 27 sampled images; `[numthreads(15, 15, 1)]`. It reads the
 // `_PREV` histories and writes the current ones plus the a-trous inputs.
-constexpr uint32_t TEMPORAL_BINDING_COUNT = 37;
+constexpr uint32_t TEMPORAL_BINDING_COUNT = 39;
 constexpr ComposeBinding TEMPORAL_BINDINGS[TEMPORAL_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_Q2_HIST_MOMENTS_SPEC,       true, false }, //  37  framebufQ2HistMomentsSpec
@@ -413,6 +415,8 @@ constexpr ComposeBinding TEMPORAL_BINDINGS[TEMPORAL_BINDING_COUNT] =
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS_PREV,    false, false }, // 132  framebufMetallicRoughness_Prev_Sampled
     { FB_IMAGE_INDEX_DEPTH_GRAD,                 false, false }, // 135  framebufDepthGrad_Sampled
     { FB_IMAGE_INDEX_MOTION,                     false, false }, // 137  framebufMotion_Sampled
+    { FB_IMAGE_INDEX_UNFILTERED_DIRECT,          false, false }, // 138  framebufUnfilteredDirect_Sampled
+    { FB_IMAGE_INDEX_UNFILTERED_SPECULAR,        false, false }, // 139  framebufUnfilteredSpecular_Sampled
     { FB_IMAGE_INDEX_SURFACE_POSITION,           false, false }, // 143  framebufSurfacePosition_Sampled
     { FB_IMAGE_INDEX_SURFACE_POSITION_PREV,      false, false }, // 144  framebufSurfacePosition_Prev_Sampled
     { FB_IMAGE_INDEX_VIEW_DIRECTION,             false, false }, // 147  framebufViewDirection_Sampled
@@ -546,6 +550,22 @@ constexpr ComposeBinding PREPARE_HDR_BINDINGS[PREPARE_HDR_BINDING_COUNT] =
     { FB_IMAGE_INDEX_SCREEN_EMIS_R_T,       false, false },
 };
 
+constexpr uint32_t PREPARE_HDR_FINAL_BINDING_COUNT = 11;
+constexpr ComposeBinding PREPARE_HDR_FINAL_BINDINGS[PREPARE_HDR_FINAL_BINDING_COUNT] =
+{
+    { FB_IMAGE_INDEX_FINAL,                 true,  false },
+    { FB_IMAGE_INDEX_PRIMARY_TO_REFL_REFR,  false, false },
+    { FB_IMAGE_INDEX_THROUGHPUT,            false, false },
+    { FB_IMAGE_INDEX_SCREEN_EMISSION,       false, false },
+    { FB_IMAGE_INDEX_GOD_RAYS_FILTERED,     false, false },
+    { FB_IMAGE_INDEX_Q2_COLOR,              false, false },
+    { FB_IMAGE_INDEX_SCREEN_EMIS_R_T,       false, false },
+    { FB_IMAGE_INDEX_ACID_FOG,              false, false },
+    { FB_IMAGE_INDEX_ACID_FOG_R_T,          false, false },
+    { FB_IMAGE_INDEX_DEPTH_WORLD,           false, false },
+    { FB_IMAGE_INDEX_SURFACE_POSITION,      false, false },
+};
+
 constexpr uint32_t GLASS_BLUR_BINDING_COUNT = 10;
 constexpr ComposeBinding GLASS_BLUR_BINDINGS[GLASS_BLUR_BINDING_COUNT] =
 {
@@ -649,6 +669,10 @@ constexpr uint32_t COMPOSE_IMAGE_NONE = COMPOSE_IMAGE_COUNT;
 // the union (which the tables' static assertions rule out for every binding).
 constexpr uint32_t FindComposeImage(FramebufferImageIndex image)
 {
+    if (image == FB_IMAGE_INDEX_DEPTH_WORLD)
+    {
+        image = FB_IMAGE_INDEX_Q2_VIEW_DEPTH;
+    }
     for (uint32_t i = 0; i < COMPOSE_IMAGE_COUNT; i++)
     {
         if (COMPOSE_IMAGES[i].image == image)
@@ -708,6 +732,7 @@ constexpr bool ComposeTablesAreConsistent()
         HISTOGRAM_BINDINGS,
         CHECKERBOARD_BINDINGS,
         PREPARE_HDR_BINDINGS,
+        PREPARE_HDR_FINAL_BINDINGS,
         GLASS_BLUR_BINDINGS,
         SSS_BLUR_BINDINGS,
         PREPARE_FINAL_BINDINGS,
@@ -726,6 +751,7 @@ constexpr bool ComposeTablesAreConsistent()
         HISTOGRAM_BINDING_COUNT,
         CHECKERBOARD_BINDING_COUNT,
         PREPARE_HDR_BINDING_COUNT,
+        PREPARE_HDR_FINAL_BINDING_COUNT,
         GLASS_BLUR_BINDING_COUNT,
         SSS_BLUR_BINDING_COUNT,
         PREPARE_FINAL_BINDING_COUNT,
@@ -784,7 +810,7 @@ constexpr bool AreComposeImagesDistinct()
 // it is the image this module really moves to read-only and has to move back; 63/89 are bound by no
 // compose set, and their requirement is a same-state UnorderedAccess barrier that names the
 // god-rays module's hand-off (the class comment's contract), not a transition.
-constexpr uint32_t COMPOSE_RESTORE_COUNT = 38;
+constexpr uint32_t COMPOSE_RESTORE_COUNT = 41;
 constexpr FramebufferImageIndex COMPOSE_RESTORE_IMAGES[COMPOSE_RESTORE_COUNT] =
 {
     FB_IMAGE_INDEX_SURFACE_POSITION,
@@ -796,6 +822,9 @@ constexpr FramebufferImageIndex COMPOSE_RESTORE_IMAGES[COMPOSE_RESTORE_COUNT] =
     FB_IMAGE_INDEX_MOTION,
     FB_IMAGE_INDEX_UNFILTERED_DIRECT,
     FB_IMAGE_INDEX_UNFILTERED_SPECULAR,
+    FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_R,
+    FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_G,
+    FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_B,
     FB_IMAGE_INDEX_UNFILTERED_INDIRECT_SPECULAR,
     FB_IMAGE_INDEX_PRIMARY_TO_REFL_REFR,
     FB_IMAGE_INDEX_THROUGHPUT,
@@ -827,7 +856,7 @@ constexpr FramebufferImageIndex COMPOSE_RESTORE_IMAGES[COMPOSE_RESTORE_COUNT] =
     FB_IMAGE_INDEX_VIEW_DIRECTION,
 };
 
-constexpr uint32_t CHAIN_RESTORE_COUNT = 70;
+constexpr uint32_t CHAIN_RESTORE_COUNT = 73;
 constexpr FramebufferImageIndex CHAIN_RESTORE_IMAGES[CHAIN_RESTORE_COUNT] =
 {
     FB_IMAGE_INDEX_SURFACE_POSITION,
@@ -845,6 +874,9 @@ constexpr FramebufferImageIndex CHAIN_RESTORE_IMAGES[CHAIN_RESTORE_COUNT] =
     FB_IMAGE_INDEX_MOTION,
     FB_IMAGE_INDEX_UNFILTERED_DIRECT,
     FB_IMAGE_INDEX_UNFILTERED_SPECULAR,
+    FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_R,
+    FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_G,
+    FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_B,
     FB_IMAGE_INDEX_UNFILTERED_INDIRECT_SPECULAR,
     FB_IMAGE_INDEX_SURFACE_POSITION_PREV,
     FB_IMAGE_INDEX_VIEW_DIRECTION,
@@ -1085,10 +1117,14 @@ constexpr bool AllReadOnlyStatesRestored(const int8_t (&state)[COMPOSE_IMAGE_COU
 }
 
 constexpr bool SequenceRestoredBy(bool filtered, bool sssBlur, bool glassBlur,
+                                  bool fuseAdapter, bool fusePrepareHdr,
                                   const FramebufferImageIndex *restore, uint32_t restoreCount)
 {
     int8_t state[COMPOSE_IMAGE_COUNT] = {};
-    ApplyPassStates(ADAPTER_BINDINGS, ADAPTER_BINDING_COUNT, state);
+    if (!fuseAdapter)
+    {
+        ApplyPassStates(ADAPTER_BINDINGS, ADAPTER_BINDING_COUNT, state);
+    }
     if (filtered)
     {
         ApplyPassStates(GRADIENT_IMG_BINDINGS, GRADIENT_IMG_BINDING_COUNT, state);
@@ -1105,12 +1141,19 @@ constexpr bool SequenceRestoredBy(bool filtered, bool sssBlur, bool glassBlur,
     ApplyPassStates(HISTOGRAM_BINDINGS, HISTOGRAM_BINDING_COUNT, state);
     ApplyPassStates(CHECKERBOARD_BINDINGS, CHECKERBOARD_BINDING_COUNT, state);
     ApplyOverlayHandoffStates(state);
-    ApplyPassStates(PREPARE_HDR_BINDINGS, PREPARE_HDR_BINDING_COUNT, state);
-    if (glassBlur)
+    if (fusePrepareHdr)
     {
-        ApplyPassStates(GLASS_BLUR_BINDINGS, GLASS_BLUR_BINDING_COUNT, state);
+        ApplyPassStates(PREPARE_HDR_FINAL_BINDINGS, PREPARE_HDR_FINAL_BINDING_COUNT, state);
     }
-    ApplyPassStates(PREPARE_FINAL_BINDINGS, PREPARE_FINAL_BINDING_COUNT, state);
+    else
+    {
+        ApplyPassStates(PREPARE_HDR_BINDINGS, PREPARE_HDR_BINDING_COUNT, state);
+        if (glassBlur)
+        {
+            ApplyPassStates(GLASS_BLUR_BINDINGS, GLASS_BLUR_BINDING_COUNT, state);
+        }
+        ApplyPassStates(PREPARE_FINAL_BINDINGS, PREPARE_FINAL_BINDING_COUNT, state);
+    }
     return AllReadOnlyStatesRestored(state, restore, restoreCount);
 }
 
@@ -1122,20 +1165,35 @@ constexpr bool BindingReadOnlyCoveredBy(const ComposeBinding *bindings, uint32_t
     return AllReadOnlyStatesRestored(state, restore, restoreCount);
 }
 
-constexpr bool RestoreListsCoverSampledReads()
+constexpr bool CoreComposeRestoreListsCovered()
 {
-    return SequenceRestoredBy(false, false, false, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
-           SequenceRestoredBy(false, false, true, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
-           SequenceRestoredBy(false, true, false, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
-           SequenceRestoredBy(false, true, true, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
-           SequenceRestoredBy(true, false, false, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
-           SequenceRestoredBy(true, false, true, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
-           SequenceRestoredBy(true, true, false, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
-           SequenceRestoredBy(true, true, true, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
+    return SequenceRestoredBy(false, false, false, false, false, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
+           SequenceRestoredBy(false, false, false, false, true,  COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
+           SequenceRestoredBy(false, false, true,  false, false, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
+           SequenceRestoredBy(false, true,  false, false, false, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
+           SequenceRestoredBy(false, true,  false, false, true,  COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
+           SequenceRestoredBy(false, true,  true,  false, false, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
            BindingReadOnlyCoveredBy(GRADIENT_REPROJECT_BINDINGS, GRADIENT_REPROJECT_BINDING_COUNT,
                                     GRADIENT_REPROJECT_RESTORE_IMAGES, GRADIENT_REPROJECT_RESTORE_COUNT) &&
            BindingReadOnlyCoveredBy(TAAU_BINDINGS, TAAU_BINDING_COUNT,
                                     TAAU_RESTORE_IMAGES, TAAU_RESTORE_COUNT);
+}
+
+constexpr bool ChainRestoreListsCovered()
+{
+    return SequenceRestoredBy(true,  false, false, false, false, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
+           SequenceRestoredBy(true,  false, false, true,  true,  CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
+           SequenceRestoredBy(true,  false, true,  false, false, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
+           SequenceRestoredBy(true,  false, true,  true,  false, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
+           SequenceRestoredBy(true,  true,  false, false, false, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
+           SequenceRestoredBy(true,  true,  false, true,  true,  CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
+           SequenceRestoredBy(true,  true,  true,  false, false, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
+           SequenceRestoredBy(true,  true,  true,  true,  false, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT);
+}
+
+constexpr bool RestoreListsCoverSampledReads()
+{
+    return CoreComposeRestoreListsCovered() && ChainRestoreListsCovered();
 }
 
 static_assert(RestoreListsCoverSampledReads(),
@@ -1594,6 +1652,46 @@ void RhiRtComposePass::SetDistortionPass(RhiDistortionPass *pDistortion)
     distortionPass = pDistortion;
 }
 
+void RhiRtComposePass::ResetTargetHandles(Target &target)
+{
+    target.gradientReprojectSet = nullptr;
+    target.adapterSet = nullptr;
+    target.gradientImgSet = nullptr;
+    target.gradientAtrousSet = nullptr;
+    target.temporalSet = nullptr;
+    target.atrousLfSet = nullptr;
+    target.atrousSet = nullptr;
+    target.interleaveSet = nullptr;
+    target.histogramSet = nullptr;
+    target.histogramFusedSet = nullptr;
+    target.checkerboardSet = nullptr;
+    target.checkerboardTilesSet = nullptr;
+    target.checkerboardTilesBuffer = nullptr;
+    target.prepareHdrSet = nullptr;
+    target.prepareHdrFinalSet = nullptr;
+    target.glassBlurSet = nullptr;
+    target.sssBlurSet = nullptr;
+    target.prepareFinalSet = nullptr;
+    target.taauSet = nullptr;
+    target.prepareFinalBloomTexture = nullptr;
+    target.taauReactiveTexture = nullptr;
+    target.splitReactiveTexture = nullptr;
+    target.reactiveMaskCleared = false;
+
+    for (nvrhi::TextureHandle &texture : target.engineTextures)
+    {
+        texture = nullptr;
+    }
+
+    target.uniformSet = nullptr;
+    target.uniformBuffer = nullptr;
+    std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
+    target.width = 0;
+    target.height = 0;
+    target.upscaledWidth = 0;
+    target.upscaledHeight = 0;
+}
+
 RhiRtComposePass::~RhiRtComposePass()
 {
     if (device != nullptr)
@@ -1606,39 +1704,7 @@ RhiRtComposePass::~RhiRtComposePass()
 
     for (Target &target : targets)
     {
-        target.gradientReprojectSet = nullptr;
-        target.adapterSet = nullptr;
-        target.gradientImgSet = nullptr;
-        target.gradientAtrousSet = nullptr;
-        target.temporalSet = nullptr;
-        target.atrousLfSet = nullptr;
-        target.atrousSet = nullptr;
-        target.interleaveSet = nullptr;
-        target.histogramSet = nullptr;
-        target.histogramFusedSet = nullptr;
-        target.checkerboardSet = nullptr;
-        target.prepareHdrSet = nullptr;
-        target.glassBlurSet = nullptr;
-        target.sssBlurSet = nullptr;
-        target.prepareFinalSet = nullptr;
-        target.taauSet = nullptr;
-        target.prepareFinalBloomTexture = nullptr;
-        target.taauReactiveTexture = nullptr;
-        target.splitReactiveTexture = nullptr;
-        target.reactiveMaskCleared = false;
-
-        for (nvrhi::TextureHandle &texture : target.engineTextures)
-        {
-            texture = nullptr;
-        }
-
-        target.uniformSet = nullptr;
-        target.uniformBuffer = nullptr;
-        std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
-        target.width = 0;
-        target.height = 0;
-        target.upscaledWidth = 0;
-        target.upscaledHeight = 0;
+        ResetTargetHandles(target);
     }
 
     // The tonemapping wraps and their sets reference an engine buffer that outlives the pass; the
@@ -1675,10 +1741,12 @@ RhiRtComposePass::~RhiRtComposePass()
 
     taauPipeline = nullptr;
     prepareHdrPipeline = nullptr;
+    prepareHdrFinalPipeline = nullptr;
     glassBlurPipeline = nullptr;
     sssBlurPipeline = nullptr;
     prepareFinalPipeline = nullptr;
     checkerboardPipeline = nullptr;
+    checkerboardTilesPipeline = nullptr;
     averagePipeline = nullptr;
     histogramPipeline = nullptr;
     interleavePipeline = nullptr;
@@ -1699,9 +1767,13 @@ RhiRtComposePass::~RhiRtComposePass()
     taauFramebufferLayout = nullptr;
     prepareFinalFramebufferLayout = nullptr;
     prepareHdrFramebufferLayout = nullptr;
+    prepareHdrFinalFramebufferLayout = nullptr;
+    prepareHdrFinalRadianceLayout = nullptr;
+    prepareHdrFinalControlLayout = nullptr;
     glassBlurFramebufferLayout = nullptr;
     sssBlurFramebufferLayout = nullptr;
     checkerboardFramebufferLayout = nullptr;
+    checkerboardTilesInputLayout = nullptr;
     histogramFramebufferLayout = nullptr;
     interleaveFramebufferLayout = nullptr;
     atrousFramebufferLayout = nullptr;
@@ -1719,10 +1791,12 @@ RhiRtComposePass::~RhiRtComposePass()
 
     taauShader = nullptr;
     prepareHdrShader = nullptr;
+    prepareHdrFinalShader = nullptr;
     glassBlurShader = nullptr;
     sssBlurShader = nullptr;
     prepareFinalShader = nullptr;
     checkerboardShader = nullptr;
+    checkerboardTilesShader = nullptr;
     averageShader = nullptr;
     histogramShader = nullptr;
     interleaveShader = nullptr;
@@ -1756,8 +1830,30 @@ bool RhiRtComposePass::CreateComposeBindingLayouts()
     histogramFramebufferLayout =
         CreateFramebufferLayout(device, HISTOGRAM_BINDINGS, HISTOGRAM_BINDING_COUNT);
     checkerboardFramebufferLayout = CreateCheckerboardLayout(device);
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
+        checkerboardTilesInputLayout = device->createBindingLayout(desc);
+    }
     prepareHdrFramebufferLayout =
         CreateFramebufferLayout(device, PREPARE_HDR_BINDINGS, PREPARE_HDR_BINDING_COUNT);
+    prepareHdrFinalFramebufferLayout =
+        CreateFramebufferLayout(device, PREPARE_HDR_FINAL_BINDINGS, PREPARE_HDR_FINAL_BINDING_COUNT);
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setUnorderedAccessViewOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(0));
+        prepareHdrFinalRadianceLayout = device->createBindingLayout(desc);
+    }
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, PREPARE_HDR_FINAL_PUSH_SIZE));
+        prepareHdrFinalControlLayout = device->createBindingLayout(desc);
+    }
     glassBlurFramebufferLayout =
         CreateFramebufferLayout(device, GLASS_BLUR_BINDINGS, GLASS_BLUR_BINDING_COUNT);
     prepareFinalFramebufferLayout = CreatePrepareFinalLayout(device);
@@ -1858,6 +1954,45 @@ bool RhiRtComposePass::CreateComposeBindingLayouts()
     return CreateFallbackGiComposeLayout() && CreatePrepareHdrIndirectLayout();
 }
 
+bool RhiRtComposePass::AllComposeLayoutsCreated() const
+{
+    const nvrhi::IBindingLayout *const layouts[] = {
+        gradientReprojectFramebufferLayout.Get(),
+        adapterFramebufferLayout.Get(),
+        gradientImgFramebufferLayout.Get(),
+        gradientAtrousFramebufferLayout.Get(),
+        temporalFramebufferLayout.Get(),
+        atrousLfFramebufferLayout.Get(),
+        atrousFramebufferLayout.Get(),
+        interleaveFramebufferLayout.Get(),
+        histogramFramebufferLayout.Get(),
+        checkerboardFramebufferLayout.Get(),
+        checkerboardTilesInputLayout.Get(),
+        prepareHdrFramebufferLayout.Get(),
+        prepareHdrFinalFramebufferLayout.Get(),
+        prepareHdrFinalRadianceLayout.Get(),
+        prepareHdrFinalControlLayout.Get(),
+        glassBlurFramebufferLayout.Get(),
+        prepareFinalFramebufferLayout.Get(),
+        taauFramebufferLayout.Get(),
+        uniformLayout.Get(),
+        pushConstantLayout.Get(),
+        prepareFinalControlLayout.Get(),
+        tonemappingUavLayout.Get(),
+        tonemappingSrvLayout.Get(),
+        emptyLayout.Get(),
+        volumetricLayout.Get(),
+    };
+    for (const nvrhi::IBindingLayout *layout : layouts)
+    {
+        if (layout == nullptr)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
                               rhi::RhiFrameContext *pFrameContext,
                               const Tonemapping *pTonemapping,
@@ -1939,17 +2074,7 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
         volumetricLayout = device->createBindingLayout(desc);
     }
 
-    if (gradientReprojectFramebufferLayout == nullptr || adapterFramebufferLayout == nullptr ||
-        gradientImgFramebufferLayout == nullptr || gradientAtrousFramebufferLayout == nullptr ||
-        temporalFramebufferLayout == nullptr || atrousLfFramebufferLayout == nullptr ||
-        atrousFramebufferLayout == nullptr || interleaveFramebufferLayout == nullptr ||
-        histogramFramebufferLayout == nullptr || checkerboardFramebufferLayout == nullptr ||
-        prepareHdrFramebufferLayout == nullptr || glassBlurFramebufferLayout == nullptr ||
-        prepareFinalFramebufferLayout == nullptr || taauFramebufferLayout == nullptr ||
-        uniformLayout == nullptr || pushConstantLayout == nullptr ||
-        prepareFinalControlLayout == nullptr ||
-        tonemappingUavLayout == nullptr || tonemappingSrvLayout == nullptr ||
-        emptyLayout == nullptr || volumetricLayout == nullptr)
+    if (!AllComposeLayoutsCreated())
     {
         LogMessage(print, "Warning: RHI: failed to create a compose pass binding layout");
         return false;
@@ -1993,7 +2118,7 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
                                               activeGiComposeLayout, activeWaterCausticsLayout,
                                               pushConstantLayout });
     temporalPipeline = CreateComposePipeline(device, temporalShader,
-                                             { temporalFramebufferLayout, uniformLayout });
+                                             { temporalFramebufferLayout, uniformLayout, pushConstantLayout });
 
     for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
     {
@@ -2358,13 +2483,20 @@ nvrhi::IBindingSet *RhiRtComposePass::GetWaterCausticsSetForFrame(uint32_t frame
     return fallbackWaterCausticsSet.Get();
 }
 
-void RhiRtComposePass::RecordExposurePasses(nvrhi::ICommandList *pCommandList,
-                                            uint32_t frameIndex,
+void RhiRtComposePass::RecordExposurePasses(const RenderInputs &inputs,
                                             const Target &target,
                                             uint32_t groupsX,
                                             uint32_t groupsY,
                                             bool fuseInterleave)
 {
+    if (inputs.skipExposureHistogram)
+    {
+        previousExposureSlot = MAX_FRAMES_IN_FLIGHT;
+        return;
+    }
+
+    nvrhi::ICommandList *const pCommandList = inputs.pCommandList;
+    const uint32_t frameIndex = inputs.frameIndex;
     if (previousExposureSlot < MAX_FRAMES_IN_FLIGHT && previousExposureSlot != frameIndex)
     {
         rhi::transferExposureHistory(pCommandList, tonemappingBuffers[previousExposureSlot],
@@ -2376,11 +2508,19 @@ void RhiRtComposePass::RecordExposurePasses(nvrhi::ICommandList *pCommandList,
         pCommandList->writeBuffer(tonemappingBuffers[frameIndex], &reset, sizeof(reset), offsetof(ShTonemapping, resetCurve));
     }
 
+    const bool halfResHist = (inputs.width >= 512u && inputs.height >= 512u);
+    const uint32_t histGroupsX = halfResHist
+        ? Utils::GetWorkGroupCount((inputs.width + 1u) / 2u, COMPOSE_GROUP_SIZE)
+        : groupsX;
+    const uint32_t histGroupsY = halfResHist
+        ? Utils::GetWorkGroupCount((inputs.height + 1u) / 2u, COMPOSE_GROUP_SIZE)
+        : groupsY;
+
     nvrhi::IBindingSet *const activeHistogramSet =
         fuseInterleave ? target.histogramFusedSet.Get() : target.histogramSet.Get();
     RecordDispatch(pCommandList, histogramPipeline,
                    { activeHistogramSet, target.uniformSet, tonemappingUavSets[frameIndex] },
-                   groupsX, groupsY, 1);
+                   histGroupsX, histGroupsY, 1);
     RecordDispatch(pCommandList, averagePipeline,
                    { emptySet, target.uniformSet, tonemappingUavSets[frameIndex] },
                    1, 1, 1);
@@ -2654,20 +2794,19 @@ void RhiRtComposePass::EnsureDummyTexturesCleared(nvrhi::ICommandList *pCommandL
     }
 }
 
-void RhiRtComposePass::RunDistortionPass(const RenderInputs &inputs, Target &target)
+namespace
 {
-    if (distortionPass == nullptr || !distortionPass->IsCreated())
-    {
-        return;
-    }
-
+RhiDistortionPass::RenderInputs BuildDistortionInputs(const RhiRtComposePass::RenderInputs &inputs,
+                                                      nvrhi::ITexture *pHdrSource,
+                                                      nvrhi::ITexture *pBaseReactiveMask)
+{
     RhiDistortionPass::RenderInputs dInputs;
     dInputs.pCommandList = inputs.pCommandList;
     dInputs.frameIndex = inputs.frameIndex;
     dInputs.pFramebuffers = inputs.pFramebuffers;
-    dInputs.pHdrSource = target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get();
+    dInputs.pHdrSource = pHdrSource;
     dInputs.pOccluderDepth = inputs.pOccluderDepth;
-    dInputs.pBaseReactiveMask = target.splitReactiveTexture.Get();
+    dInputs.pBaseReactiveMask = pBaseReactiveMask;
     dInputs.width = inputs.width;
     dInputs.height = inputs.height;
     dInputs.pUniformBuffer = inputs.pUniformBuffer;
@@ -2702,6 +2841,49 @@ void RhiRtComposePass::RunDistortionPass(const RenderInputs &inputs, Target &tar
         dInputs.waves.xMultiplier = pWaves->xMultiplier;
     }
 
+    return dInputs;
+}
+
+bool NeedsBloomInputNeighbors(const RhiRtComposePass::RenderInputs &inputs, float opticalCaStrength)
+{
+    if (std::isfinite(inputs.postEffectParams.localExposure) && inputs.postEffectParams.localExposure > 0.0f)
+    {
+        return true;
+    }
+    if (const auto *dof = inputs.postEffectParams.pNearDof)
+    {
+        if (std::isfinite(dof->strength) && dof->strength > 0.0f)
+        {
+            return true;
+        }
+    }
+    if (opticalCaStrength > 0.0f)
+    {
+        return true;
+    }
+    if (const auto *fb = inputs.postEffectParams.pGameplayFeedback)
+    {
+        return fb->damage > 0.0f || fb->liquid > 0.0f || fb->suit > 0.0f;
+    }
+    return false;
+}
+} // namespace
+
+void RhiRtComposePass::RunDistortionPass(const RenderInputs &inputs, Target &target)
+{
+    if (distortionPass == nullptr || !distortionPass->IsCreated())
+    {
+        return;
+    }
+
+    const RhiDistortionPass::RenderInputs dInputs = BuildDistortionInputs(
+        inputs, target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get(), target.splitReactiveTexture.Get());
+    if (!distortionPass->WillRender(dInputs))
+    {
+        distortionPass->MarkInactive(inputs.frameIndex, dInputs.waves, inputs.currentTime);
+        return;
+    }
+
     RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_BLOOM_INPUT);
     RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_DEPTH_WORLD);
     RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_SURFACE_POSITION);
@@ -2712,11 +2894,8 @@ void RhiRtComposePass::RunDistortionPass(const RenderInputs &inputs, Target &tar
     }
     inputs.pCommandList->commitBarriers();
     distortionPass->Render(dInputs);
-    if (dInputs.primitiveCount > 0u || dInputs.settings.isActive || dInputs.waves.isActive)
-    {
-        // Active distortion can mutate splitReactiveTexture; re-clear on the next dry frame.
-        target.reactiveMaskCleared = false;
-    }
+    // Active distortion can mutate splitReactiveTexture; re-clear on the next dry frame.
+    target.reactiveMaskCleared = false;
 }
 
 float RhiRtComposePass::EvaluateOpticalCa(const QrPostEffectChromaticAberration *pChromaticAberration,
@@ -2775,21 +2954,23 @@ float RhiRtComposePass::EvaluateOpticalCa(const QrPostEffectChromaticAberration 
     return progress * effectiveIntensity;
 }
 
+bool RhiRtComposePass::WillBloomRun(const RenderInputs &inputs) const
+{
+    const auto *pBloom = inputs.postEffectParams.pBloom;
+    return bloomPass != nullptr && bloomPass->IsCreated() && pBloom != nullptr &&
+           pBloom->isActive && std::isfinite(pBloom->intensity) && (pBloom->intensity > 0.0f);
+}
+
 nvrhi::ITexture *RhiRtComposePass::DispatchBloomPass(const RenderInputs &inputs,
                                                      nvrhi::ITexture *pHdrSource,
                                                      float &outBloomStrength)
 {
     outBloomStrength = 0.0f;
+    if (!WillBloomRun(inputs))
+    {
+        return nullptr;
+    }
     const auto *pBloom = inputs.postEffectParams.pBloom;
-    if (bloomPass == nullptr || !bloomPass->IsCreated() || pBloom == nullptr || !pBloom->isActive)
-    {
-        return nullptr;
-    }
-
-    if (!std::isfinite(pBloom->intensity) || !(pBloom->intensity > 0.0f))
-    {
-        return nullptr;
-    }
 
     bloomPass->Render(inputs.pCommandList, inputs.frameIndex, pHdrSource,
                       inputs.width, inputs.height, BuildBloomSettings(*pBloom));
@@ -2822,7 +3003,8 @@ bool RhiRtComposePass::PrepareTargetsForFrame(const PrepareTargetsInputs &inputs
 void RhiRtComposePass::RunOpticalAndPrepareFinal(const RenderInputs &inputs,
                                                  Target &target,
                                                  uint32_t groupsX,
-                                                 uint32_t groupsY)
+                                                 uint32_t groupsY,
+                                                 float opticalCaStrength)
 {
     nvrhi::ITexture *const pHdrSource = target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get();
 
@@ -2832,8 +3014,6 @@ void RhiRtComposePass::RunOpticalAndPrepareFinal(const RenderInputs &inputs,
     nvrhi::ITexture *const pBloomTexture =
         pBloomResult != nullptr ? pBloomResult : opticalDummyTexture.Get();
 
-    const float opticalCaStrength =
-        EvaluateOpticalCa(inputs.postEffectParams.pChromaticAberration, inputs.currentTime);
     const OpticalControlPush push =
         BuildOpticalControlPush(inputs, bloomStrength, pBloomResult != nullptr, opticalCaStrength);
 
@@ -2875,7 +3055,7 @@ void RhiRtComposePass::RecordComposePostFilterPasses(const RenderInputs &inputs,
         }
     }
 
-    RecordExposurePasses(pCommandList, inputs.frameIndex, target, groupsX, groupsY, mode.fuseInterleave);
+    RecordExposurePasses(inputs, target, groupsX, groupsY, mode.fuseInterleave);
 
     if (mode.dryDirectFinal)
     {
@@ -2888,6 +3068,29 @@ void RhiRtComposePass::RecordComposePostFilterPasses(const RenderInputs &inputs,
             pCommandList->setTextureState(
                 target.splitReactiveTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
             target.reactiveMaskCleared = true;
+        }
+    }
+    else if (mode.tileCheckerboard)
+    {
+        if ((!target.reactiveMaskCleared || mode.hasReflRefr) && target.splitReactiveTexture != nullptr)
+        {
+            pCommandList->setTextureState(
+                target.splitReactiveTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+            pCommandList->clearTextureFloat(
+                target.splitReactiveTexture, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+            pCommandList->setTextureState(
+                target.splitReactiveTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+            target.reactiveMaskCleared = !mode.hasReflRefr;
+        }
+        if (mode.hasReflRefr && PrepareCheckerboardTilesSet(target, inputs.pReflRefrActiveTiles))
+        {
+            RequireImageUnorderedAccess(pCommandList, target, FB_IMAGE_INDEX_FINAL);
+            RequireImageUnorderedAccess(pCommandList, target, FB_IMAGE_INDEX_SCREEN_EMISSION);
+            const uint32_t checkerboardPush = 1u;
+            RecordDispatchIndirect(pCommandList, checkerboardTilesPipeline,
+                                   { target.checkerboardSet, target.uniformSet, target.checkerboardTilesSet },
+                                   inputs.pReflRefrIndirectArgs, 0u,
+                                   &checkerboardPush, sizeof(checkerboardPush));
         }
     }
     else
@@ -2945,6 +3148,61 @@ void RhiRtComposePass::RestoreComposeFrameImages(nvrhi::ICommandList *pCommandLi
     pCommandList->commitBarriers();
 }
 
+bool RhiRtComposePass::CanFusePrepareHdrFinal(const RenderInputs &inputs,
+                                              bool runGlassBlur,
+                                              bool distortionWillRun,
+                                              float opticalCaStrength)
+{
+    return !runGlassBlur && !distortionWillRun && !WillBloomRun(inputs) &&
+           !NeedsBloomInputNeighbors(inputs, opticalCaStrength) &&
+           inputs.coreQ2Rtx && !inputs.debugShowActive &&
+           EnsurePrepareHdrFinalPipeline();
+}
+
+namespace
+{
+bool IsDryDirectFinal(bool fuseInterleave, bool hasReflRefr, bool hasFogVolumes, bool glassBlurEnabled)
+{
+    return fuseInterleave && !hasReflRefr && !hasFogVolumes && !glassBlurEnabled;
+}
+
+bool HasCheckerboardTileBuffers(const RhiRtComposePass::RenderInputs &inputs)
+{
+    return inputs.pReflRefrActiveTiles != nullptr && inputs.pReflRefrIndirectArgs != nullptr;
+}
+
+bool ShouldFuseAdapterIntoTemporal(bool filterEnabled, bool finalGatherActive, bool varianceAntilagActive)
+{
+    return filterEnabled && finalGatherActive && varianceAntilagActive;
+}
+} // namespace
+
+RhiRtComposePass::ComposeDispatchPlan RhiRtComposePass::BuildComposeDispatchPlan(
+    const RenderInputs &inputs,
+    bool distortionWillRun,
+    float opticalCaStrength)
+{
+    ComposeDispatchPlan plan;
+    plan.fuseInterleave = !inputs.sssBlurEnabled && !inputs.glassBlurEnabled;
+    plan.hasReflRefr = !inputs.pFramebuffers->IsLazyStubImage(FB_IMAGE_INDEX_Q2_TRANSPARENT);
+    const bool hasFogVolumes = !inputs.pFramebuffers->IsLazyStubImage(FB_IMAGE_INDEX_ACID_FOG);
+    plan.dryDirectFinal =
+        IsDryDirectFinal(plan.fuseInterleave, plan.hasReflRefr, hasFogVolumes, inputs.glassBlurEnabled);
+    plan.runGlassBlur = inputs.glassBlurEnabled && EnsureGlassBlurPipeline();
+    plan.distortionWillRun = distortionWillRun;
+    plan.fusePrepareHdr =
+        CanFusePrepareHdrFinal(inputs, plan.runGlassBlur, plan.distortionWillRun, opticalCaStrength);
+    plan.canTileCheckerboard =
+        !plan.dryDirectFinal && plan.fuseInterleave &&
+        (plan.fusePrepareHdr || !hasFogVolumes) &&
+        HasCheckerboardTileBuffers(inputs) &&
+        EnsureCheckerboardTilesPipeline();
+    plan.writeDirectFinal = plan.dryDirectFinal || plan.canTileCheckerboard;
+    plan.fuseAdapterIntoTemporal =
+        ShouldFuseAdapterIntoTemporal(inputs.filterEnabled, finalGatherActive, varianceAntilagActive);
+    return plan;
+}
+
 void RhiRtComposePass::Render(const RenderInputs &inputs)
 {
     Target *pTarget = PrepareFrame(inputs.pCommandList, inputs.frameIndex, inputs.pFramebuffers,
@@ -2981,23 +3239,30 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
     nvrhi::IBindingSet *const giComposeSet = GetGiComposeSetForFrame(inputs.frameIndex);
     nvrhi::IBindingSet *const waterCausticsSet = GetWaterCausticsSetForFrame(inputs.frameIndex);
 
-    const bool fuseInterleave = !inputs.sssBlurEnabled && !inputs.glassBlurEnabled;
-    const bool hasReflRefr = !inputs.pFramebuffers->IsLazyStubImage(FB_IMAGE_INDEX_Q2_TRANSPARENT);
-    const bool hasFogVolumes = !inputs.pFramebuffers->IsLazyStubImage(FB_IMAGE_INDEX_ACID_FOG);
-    const bool dryDirectFinal =
-        fuseInterleave && !hasReflRefr && !hasFogVolumes && !inputs.glassBlurEnabled;
-    const ComposeResolveMode resolveMode = { fuseInterleave, dryDirectFinal };
+    const float opticalCaStrength =
+        EvaluateOpticalCa(inputs.postEffectParams.pChromaticAberration, inputs.currentTime);
+    const RhiDistortionPass::RenderInputs dInputs = BuildDistortionInputs(
+        inputs, target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get(), target.splitReactiveTexture.Get());
+    const bool distortionWillRun = distortionPass != nullptr && distortionPass->WillRender(dInputs);
+    const ComposeDispatchPlan plan = BuildComposeDispatchPlan(inputs, distortionWillRun, opticalCaStrength);
+    const ComposeResolveMode resolveMode = {
+        plan.fuseInterleave, plan.dryDirectFinal, plan.canTileCheckerboard, plan.hasReflRefr
+    };
 
     inputs.timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_TEMPORAL);
-    const uint32_t adapterPush = (!inputs.filterEnabled && dryDirectFinal) ? 1u : 0u;
-    RecordDispatch(pCommandList, adapterPipeline,
-                   { target.adapterSet, target.uniformSet, giComposeSet, waterCausticsSet },
-                   groupsX, groupsY, 1, &adapterPush);
+    if (!plan.fuseAdapterIntoTemporal)
+    {
+        const uint32_t adapterPush = (!inputs.filterEnabled && plan.writeDirectFinal) ? 1u : 0u;
+        RecordDispatch(pCommandList, adapterPipeline,
+                       { target.adapterSet, target.uniformSet, giComposeSet, waterCausticsSet },
+                       groupsX, groupsY, 1, &adapterPush);
+    }
 
     if (inputs.filterEnabled)
     {
+        const AsvgfDispatchOptions asvgfOptions = { plan.writeDirectFinal, plan.fuseAdapterIntoTemporal };
         RecordAsvgfDenoiser(pCommandList, target, dims, giComposeSet, waterCausticsSet,
-                            inputs.timerSink, dryDirectFinal);
+                            inputs.timerSink, asvgfOptions);
     }
     else
     {
@@ -3011,10 +3276,20 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
     RecordComposeRasterOverlay(inputs, target);
 
     inputs.timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_OPTICAL);
-    RecordPrepareHdrPass(inputs, target, groupsX, groupsY);
-
-    RunDistortionPass(inputs, target);
-    RunOpticalAndPrepareFinal(inputs, target, groupsX, groupsY);
+    if (plan.fusePrepareHdr)
+    {
+        if (distortionPass != nullptr)
+        {
+            distortionPass->MarkInactive(inputs.frameIndex, dInputs.waves, inputs.currentTime);
+        }
+        RecordPrepareHdrFinalPass(inputs, target, groupsX, groupsY, plan.canTileCheckerboard);
+    }
+    else
+    {
+        RecordPrepareHdrPass(inputs, target, groupsX, groupsY);
+        RunDistortionPass(inputs, target);
+        RunOpticalAndPrepareFinal(inputs, target, groupsX, groupsY, opticalCaStrength);
+    }
     inputs.timerSink.End(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_OPTICAL);
 
     RestoreComposeFrameImages(pCommandList, target, inputs.filterEnabled);
@@ -3130,12 +3405,13 @@ void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
                                            nvrhi::IBindingSet *pGiComposeSet,
                                            nvrhi::IBindingSet *pWaterCausticsSet,
                                            const rhi::SubpassTimerSink &timerSink,
-                                           bool writeDirectFinal)
+                                           const AsvgfDispatchOptions &options)
 {
     RecordGradientDenoisePasses(pCommandList, target, dims);
 
+    const uint32_t temporalPush = options.fuseAdapterIntoTemporal ? 1u : 0u;
     RecordDispatch(pCommandList, temporalPipeline, { target.temporalSet, target.uniformSet },
-                   dims.temporalGroupsX, dims.temporalGroupsY, 1);
+                   dims.temporalGroupsX, dims.temporalGroupsY, 1, &temporalPush);
     timerSink.End(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_TEMPORAL);
     timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_ATROUS);
 
@@ -3158,7 +3434,7 @@ void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
         }
     }
 
-    RecordAtrousHfPasses(pCommandList, target, dims, pGiComposeSet, pWaterCausticsSet, writeDirectFinal);
+    RecordAtrousHfPasses(pCommandList, target, dims, pGiComposeSet, pWaterCausticsSet, options.writeDirectFinal);
 }
 
 void RhiRtComposePass::RenderGradientReproject(nvrhi::ICommandList *pCommandList,
@@ -3349,12 +3625,15 @@ void RhiRtComposePass::ReleaseFramebufferSets(Target &target)
     RetireAndClearSet(frameContext, target.histogramSet);
     RetireAndClearSet(frameContext, target.histogramFusedSet);
     RetireAndClearSet(frameContext, target.checkerboardSet);
+    RetireAndClearSet(frameContext, target.checkerboardTilesSet);
     RetireAndClearSet(frameContext, target.prepareHdrSet);
+    RetireAndClearSet(frameContext, target.prepareHdrFinalSet);
     RetireAndClearSet(frameContext, target.prepareFinalSet);
     RetireAndClearSet(frameContext, target.taauSet);
     RetireAndClearSet(frameContext, target.glassBlurSet);
     RetireAndClearSet(frameContext, target.sssBlurSet);
 
+    target.checkerboardTilesBuffer = nullptr;
     target.prepareFinalBloomTexture = nullptr;
     target.taauReactiveTexture = nullptr;
 }
@@ -3473,6 +3752,8 @@ bool RhiRtComposePass::PrepareFramebufferSets(Target &target)
           histogramFramebufferLayout.Get(), "histogram" },
         { std::addressof(target.prepareHdrSet), PREPARE_HDR_BINDINGS, PREPARE_HDR_BINDING_COUNT,
           prepareHdrFramebufferLayout.Get(), "prepare-HDR" },
+        { std::addressof(target.prepareHdrFinalSet), PREPARE_HDR_FINAL_BINDINGS, PREPARE_HDR_FINAL_BINDING_COUNT,
+          prepareHdrFinalFramebufferLayout.Get(), "prepare-HDR-final" },
     };
 
     for (const ComposeFramebufferSetEntry &entry : entries)
@@ -3812,6 +4093,8 @@ void RhiRtComposePass::ReleaseIndirectResources()
     {
         prepareHdrIndirectSets[i] = nullptr;
         prepareHdrScreenRadianceKeys[i] = nullptr;
+        prepareHdrFinalRadianceSets[i] = nullptr;
+        prepareHdrFinalRadianceKeys[i] = nullptr;
         glassBlurIndirectBuffers[i] = nullptr;
     }
     screenRadianceFallbackTex = nullptr;
@@ -3895,6 +4178,131 @@ bool RhiRtComposePass::EnsureTaauPipeline()
 {
     return EnsureLazyPipeline(7u, TAAU_SHADER_FILE_NAME, taauShader,
                               taauPipeline, { taauFramebufferLayout, uniformLayout });
+}
+
+bool RhiRtComposePass::EnsureCheckerboardTilesPipeline()
+{
+    return EnsureLazyPipeline(8u, CHECKERBOARD_TILES_SHADER_FILE_NAME, checkerboardTilesShader,
+                              checkerboardTilesPipeline,
+                              { checkerboardFramebufferLayout, uniformLayout,
+                                checkerboardTilesInputLayout, pushConstantLayout });
+}
+
+bool RhiRtComposePass::EnsurePrepareHdrFinalPipeline()
+{
+    return EnsureLazyPipeline(9u, PREPARE_HDR_FINAL_SHADER_FILE_NAME, prepareHdrFinalShader,
+                              prepareHdrFinalPipeline,
+                              { prepareHdrFinalFramebufferLayout, uniformLayout,
+                                tonemappingSrvLayout, prepareHdrFinalRadianceLayout,
+                                volumetricLayout, prepareHdrFinalControlLayout });
+}
+
+bool RhiRtComposePass::PrepareCheckerboardTilesSet(Target &target, nvrhi::IBuffer *pActiveTiles)
+{
+    if (pActiveTiles == nullptr || checkerboardTilesInputLayout == nullptr)
+    {
+        return false;
+    }
+    if (target.checkerboardTilesSet != nullptr && target.checkerboardTilesBuffer == pActiveTiles)
+    {
+        return true;
+    }
+    RetireAndClearSet(frameContext, target.checkerboardTilesSet);
+    nvrhi::BindingSetDesc setDesc;
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, pActiveTiles));
+    target.checkerboardTilesSet = device->createBindingSet(setDesc, checkerboardTilesInputLayout);
+    target.checkerboardTilesBuffer = target.checkerboardTilesSet != nullptr ? pActiveTiles : nullptr;
+    if (target.checkerboardTilesSet == nullptr)
+    {
+        ReportComposeSetFailure(warnedBadTable, print, "checkerboard tiles");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRtComposePass::PreparePrepareHdrFinalRadianceSet(uint32_t frameIndex,
+                                                         nvrhi::ITexture *pScreenRadianceMip0)
+{
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT || pScreenRadianceMip0 == nullptr ||
+        prepareHdrFinalRadianceLayout == nullptr)
+    {
+        return false;
+    }
+    if (prepareHdrFinalRadianceSets[frameIndex] != nullptr &&
+        prepareHdrFinalRadianceKeys[frameIndex] == pScreenRadianceMip0)
+    {
+        return true;
+    }
+    RetireAndClearSet(frameContext, prepareHdrFinalRadianceSets[frameIndex]);
+    nvrhi::BindingSetDesc setDesc;
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+        0, pScreenRadianceMip0, nvrhi::Format::RGBA16_FLOAT,
+        nvrhi::TextureSubresourceSet(nvrhi::MipLevel(0u), nvrhi::MipLevel(1u), 0u, 1u)));
+    prepareHdrFinalRadianceSets[frameIndex] = device->createBindingSet(setDesc, prepareHdrFinalRadianceLayout);
+    prepareHdrFinalRadianceKeys[frameIndex] =
+        prepareHdrFinalRadianceSets[frameIndex] != nullptr ? pScreenRadianceMip0 : nullptr;
+    if (prepareHdrFinalRadianceSets[frameIndex] == nullptr)
+    {
+        ReportComposeSetFailure(warnedBadTable, print, "prepare-HDR-final radiance");
+        return false;
+    }
+    return true;
+}
+
+void RhiRtComposePass::RecordPrepareHdrFinalPass(const RenderInputs &inputs,
+                                                 Target &target,
+                                                 uint32_t groupsX,
+                                                 uint32_t groupsY,
+                                                 bool directAcidFogRt)
+{
+    nvrhi::ICommandList *const pCommandList = inputs.pCommandList;
+    nvrhi::ITexture *pScreenRadianceTarget = nullptr;
+    if (finalGatherActive && idTech8GiPass != nullptr && idTech8GiPass->IsCreated())
+    {
+        pScreenRadianceTarget =
+            idTech8GiPass->PrepareScreenRadianceMip0Target(inputs.width, inputs.height);
+    }
+    const bool captureScreenRadiance = (pScreenRadianceTarget != nullptr);
+    nvrhi::ITexture *const pRadianceTex =
+        captureScreenRadiance ? pScreenRadianceTarget : screenRadianceFallbackTex.Get();
+
+    if (!PreparePrepareHdrFinalRadianceSet(inputs.frameIndex, pRadianceTex))
+    {
+        return;
+    }
+    if (captureScreenRadiance)
+    {
+        pCommandList->setTextureState(
+            pScreenRadianceTarget,
+            nvrhi::TextureSubresourceSet(nvrhi::MipLevel(0u), nvrhi::MipLevel(1u), 0u, 1u),
+            nvrhi::ResourceStates::UnorderedAccess);
+        pCommandList->commitBarriers();
+    }
+
+    struct PrepareHdrFinalPush
+    {
+        float displayPeak = 1.0f;
+        uint32_t flags = 0u;
+        uint32_t pad0 = 0u;
+        uint32_t pad1 = 0u;
+    };
+    static_assert(sizeof(PrepareHdrFinalPush) == PREPARE_HDR_FINAL_PUSH_SIZE);
+
+    PrepareHdrFinalPush pushData;
+    pushData.displayPeak = std::max(1.0f, SanitizeClamped(inputs.hdrDisplayPeakRatio, 1.0f, 128.0f));
+    pushData.flags = (captureScreenRadiance ? 1u : 0u) | (directAcidFogRt ? 2u : 0u);
+
+    RecordDispatch(pCommandList, prepareHdrFinalPipeline,
+                   { target.prepareHdrFinalSet, target.uniformSet,
+                     tonemappingSrvSets[inputs.frameIndex],
+                     prepareHdrFinalRadianceSets[inputs.frameIndex], volumetricSet },
+                   groupsX, groupsY, 1,
+                   reinterpret_cast<const uint32_t *>(&pushData), sizeof(pushData));
+
+    if (captureScreenRadiance)
+    {
+        idTech8GiPass->FinalizeScreenRadianceMip0Capture(pCommandList, inputs.width, inputs.height);
+    }
 }
 
 bool RhiRtComposePass::PrepareBlurSets(Target &target)

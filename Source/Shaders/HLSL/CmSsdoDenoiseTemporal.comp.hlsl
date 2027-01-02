@@ -89,11 +89,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
         const bool cTraced = (isRegularPixOdd(cReg) == activeField);
         const float cDepth = g_ssdoViewDepth.Load(int3(cCb, 0)).r;
         const uint cNorm = g_ssdoNormal.Load(int3(cCb, 0)).r;
-        centerMotion = g_ssdoMotion.Load(int3(cCb, 0));
-        surfPosEnc = g_ssdoSurfacePosition.Load(int3(cCb, 0));
-        const float cPom = max(centerMotion.w, 0.0);
-        const bool cFp = (asuint(surfPosEnc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
-        s_raw[cLy][cLx] = cTraced
+        const bool cValidDepth = (cDepth > 0.0 && cDepth <= globalUniform.rayLength);
+        float cPom = 0.0;
+        bool cFp = false;
+        if (cValidDepth)
+        {
+            centerMotion = g_ssdoMotion.Load(int3(cCb, 0));
+            surfPosEnc = g_ssdoSurfacePosition.Load(int3(cCb, 0));
+            cPom = max(centerMotion.w, 0.0);
+            cFp = (asuint(surfPosEnc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+        }
+        s_raw[cLy][cLx] = (cTraced && cValidDepth)
             ? ssdoPackHalf4(g_ssdoRaw.Load(int3(cReg.x >> 1, cReg.y, 0)))
             : uint2(0u, 0u);
         s_depth[cLy][cLx] = cDepth;
@@ -129,14 +135,23 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
             {
                 const int2 lCb = getCheckerboardPix(lReg);
                 const float lDepth = g_ssdoViewDepth.Load(int3(lCb, 0)).r;
-                const uint lNorm = g_ssdoNormal.Load(int3(lCb, 0)).r;
-                const float lPom = max(g_ssdoMotion.Load(int3(lCb, 0)).w, 0.0);
-                const float lSurfW = g_ssdoSurfacePosition.Load(int3(lCb, 0)).w;
-                const bool lFp = (asuint(lSurfW) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
-                s_raw[ly][lx] = ssdoPackHalf4(g_ssdoRaw.Load(int3(lReg.x >> 1, lReg.y, 0)));
-                s_depth[ly][lx] = lDepth;
-                s_norm[ly][lx] = lNorm;
-                s_pom_fp[ly][lx] = lFp ? -(lPom + 1.0) : lPom;
+                if (lDepth > 0.0 && lDepth <= globalUniform.rayLength)
+                {
+                    const uint lNorm = g_ssdoNormal.Load(int3(lCb, 0)).r;
+                    const float lPom = max(g_ssdoMotion.Load(int3(lCb, 0)).w, 0.0);
+                    const float lSurfW = g_ssdoSurfacePosition.Load(int3(lCb, 0)).w;
+                    const bool lFp = (asuint(lSurfW) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+                    s_raw[ly][lx] = ssdoPackHalf4(g_ssdoRaw.Load(int3(lReg.x >> 1, lReg.y, 0)));
+                    s_depth[ly][lx] = lDepth;
+                    s_norm[ly][lx] = lNorm;
+                    s_pom_fp[ly][lx] = lFp ? -(lPom + 1.0) : lPom;
+                }
+                else
+                {
+                    s_depth[ly][lx] = lDepth;
+                    s_raw[ly][lx] = uint2(0u, 0u);
+                    s_pom_fp[ly][lx] = 0.0;
+                }
             }
         }
     }

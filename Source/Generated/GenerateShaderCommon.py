@@ -955,7 +955,7 @@ FRAMEBUFFERS = {
     "SurfacePosition"                   : (FLOAT32,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
     "VisibilityBuffer"                  : (UINT32,    CHANNELS_RG,   FRAMEBUF_FLAGS_STORE_PREV),
     "ViewDirection"                     : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
-    "PrimaryToReflRefr"                 : (UINT32,    CHANNELS_RGBA, 0),
+    "PrimaryToReflRefr"                 : (UINT32,    CHANNELS_RG,   0),
     "Throughput"                        : (FLOAT16,   CHANNELS_RGBA, 0),
     "PreFinal"                          : (PACKED_11, CHANNELS_RGB,  0),
     "Final"                             : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT),
@@ -1063,7 +1063,7 @@ if Q2_CORE_ENABLED:
         "Q2TaaHistory"                  : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_STORE_PREV),
         "Q2RngSeed"                     : (UINT32,    CHANNELS_R,    FRAMEBUF_FLAGS_STORE_PREV),
 
-        "Q2Cluster"                     : (UINT32,    CHANNELS_R,    FRAMEBUF_FLAGS_STORE_PREV),
+        "Q2Cluster"                     : (UINT16,    CHANNELS_R,    FRAMEBUF_FLAGS_STORE_PREV),
         "Q2GlassFilter"                 : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
         "Q2GlassReflection"             : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
         "Q2GlassHistory"                : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),

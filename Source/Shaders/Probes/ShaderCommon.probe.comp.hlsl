@@ -322,7 +322,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufViewDirection_Prev_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufViewDirection_Prev_Sampler, uv, 0.0).x;
 
-    // framebufPrimaryToReflRefr  rgba32ui
+    // framebufPrimaryToReflRefr  rg32ui
     framebufPrimaryToReflRefr[pix] = uint4(1u, 1u, 1u, 1u);
     v += float(framebufPrimaryToReflRefr[pix].x);
     v += float(framebufPrimaryToReflRefr_Sampled.Load(int3(pix, 0)).x);
@@ -910,13 +910,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufQ2RngSeed_Prev_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2RngSeed_Prev_Sampler, uv, 0.0).x;
 
-    // framebufQ2Cluster  r32ui
+    // framebufQ2Cluster  r16ui
     framebufQ2Cluster[pix] = uint4(1u, 1u, 1u, 1u);
     v += float(framebufQ2Cluster[pix].x);
     v += float(framebufQ2Cluster_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2Cluster_Sampler, uv, 0.0).x;
 
-    // framebufQ2Cluster_Prev  r32ui
+    // framebufQ2Cluster_Prev  r16ui
     framebufQ2Cluster_Prev[pix] = uint4(1u, 1u, 1u, 1u);
     v += float(framebufQ2Cluster_Prev[pix].x);
     v += float(framebufQ2Cluster_Prev_Sampled.Load(int3(pix, 0)).x);

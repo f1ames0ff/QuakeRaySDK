@@ -45,7 +45,7 @@ bool trySampleImpactSurfaceColor(const float3 probeOrigin, const float3 probeDir
     rayDesc.TMin      = 0.0;
     rayDesc.TMax      = tMax;
 
-    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, globalUniform.rayCullMaskWorld, rayDesc);
+    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, q2GetSecondaryNearCullMask(globalUniform.rayCullMaskWorld), rayDesc);
     while (query.Proceed())
     {
     }

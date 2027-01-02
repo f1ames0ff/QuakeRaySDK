@@ -1896,6 +1896,7 @@ struct PreviewSectionUploadContext
     const std::function<bool(QrMaterial)> *hasMaterialEmission = nullptr;
     uint64_t baseUniqueId = 0x70000000u;
     uint64_t baseBackingUniqueId = 0x71000000u;
+    bool previewSubdivide = false;
 };
 
 struct PreviewSectionState
@@ -1945,7 +1946,8 @@ void UploadPreviewTracedSection(const PreviewSectionUploadContext &ctx,
     QrGeometryUploadInfo upload = {};
     upload.uniqueID = ctx.baseUniqueId + uint64_t(state.secIndex);
     upload.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT |
-                   (sec.hasAuthoredNormals ? 0u : QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
+                   (sec.hasAuthoredNormals ? 0u : QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT) |
+                   (ctx.previewSubdivide ? uint32_t(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT) : 0u);
     upload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
     upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON;
     upload.vertexCount = uint32_t(verts.size());
@@ -2030,7 +2032,11 @@ void UploadPreviewSectionOverlaySlice(const PreviewSectionUploadContext &ctx,
     input.colorScale = state.params.baseFactor;
     input.alphaScale =
         (state.params.type == EditorMaterialType::Glass) ? state.params.transparency : 1.0f;
+    input.emissiveScale =
+        state.params.emissiveEnabled ? std::max(0.0f, state.params.emissiveFactor) : 1.0f;
     input.disabledStagesMask = state.params.disabledStagesMask;
+    input.emissiveTextureOverride =
+        state.params.emissiveEnabled ? state.params.emissiveTexture : std::string();
     input.baseTextureOverride = state.params.baseTexture;
     input.alphaMatteMode = state.params.alphaMatteMode;
     input.alphaMatteThreshold = state.params.alphaMatteThreshold;
@@ -2400,6 +2406,7 @@ void EditorApp::UploadSinglePreviewAssemblySibling(const PreviewSiblingPoseConte
         &hasMaterialEmission,
         0x70800000ull + (uint64_t(partIdx & 0xFFu) << 12u),
         0x71800000ull + (uint64_t(partIdx & 0xFFu) << 12u),
+        m_previewSubdivide,
     };
     UploadPreviewModelSections(sibCtx, sibModel->frames[0].sections);
 }
@@ -2479,7 +2486,7 @@ void EditorApp::UploadPreviewMultiSectionModel(const ActivePreviewFrameState &fr
     const PreviewSectionUploadContext secCtx{
         m_instance, &m_previewModel, &pose, &cam, timeSeconds,
         &m_materials, cutoutBacking, &resolveMat, &resolveOverlayMat,
-        &hasMaterialEmission,
+        &hasMaterialEmission, 0x70000000u, 0x71000000u, m_previewSubdivide,
     };
     UploadPreviewModelSections(secCtx, *frameState.sections);
     if (m_editorMode == EditorMode::Material && m_materialTab == 1)
@@ -2516,7 +2523,8 @@ void EditorApp::UploadPreviewSingleMeshModel(const ActivePreviewFrameState &fram
 
     QrGeometryUploadInfo upload = {};
     upload.uniqueID = kPreviewModelUniqueId;
-    upload.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
+    upload.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT |
+                   (m_previewSubdivide ? uint32_t(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT) : 0u);
     upload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
     upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON;
     upload.vertexCount = uint32_t(verts.size());
@@ -2741,6 +2749,7 @@ void EditorApp::UnloadSceneResources()
     m_hoverGizmoPart = GizmoPart::None;
     m_hoverGizmoAxis = -1;
     m_selectedEffect = -1;
+    m_mutedHeatShimmerEffect = -1;
     m_hoverEffect = -1;
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
@@ -10464,7 +10473,7 @@ void SortBrowserFolders(std::vector<EditorApp::TextureBrowserFolder> &folders)
 }
 
 void DrawBrowserFolderNode(const std::vector<EditorApp::TextureBrowserFolder> &folders,
-                           int32_t index, int32_t &activeFolder, char (&search)[64])
+                           int32_t index, int32_t &activeFolder)
 {
     const EditorApp::TextureBrowserFolder &folder = folders[size_t(index)];
     ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth;
@@ -10491,7 +10500,6 @@ void DrawBrowserFolderNode(const std::vector<EditorApp::TextureBrowserFolder> &f
     if (ImGui::IsItemClicked())
     {
         activeFolder = index;
-        search[0] = '\0';
     }
 
     if (ImGui::IsItemHovered())
@@ -10503,7 +10511,7 @@ void DrawBrowserFolderNode(const std::vector<EditorApp::TextureBrowserFolder> &f
     {
         for (int32_t child : folder.children)
         {
-            DrawBrowserFolderNode(folders, child, activeFolder, search);
+            DrawBrowserFolderNode(folders, child, activeFolder);
         }
 
         ImGui::TreePop();
@@ -10511,7 +10519,7 @@ void DrawBrowserFolderNode(const std::vector<EditorApp::TextureBrowserFolder> &f
 }
 
 void DrawBrowserFolderPane(const std::vector<EditorApp::TextureBrowserFolder> &folders,
-                           float width, float height, int32_t &activeFolder, char (&search)[64])
+                           float width, float height, int32_t &activeFolder)
 {
     ImGui::BeginChild("##texture_folders", ImVec2(width, height), true);
     ImGui::TextDisabled("Folders");
@@ -10520,7 +10528,6 @@ void DrawBrowserFolderPane(const std::vector<EditorApp::TextureBrowserFolder> &f
     if (ImGui::Selectable("All textures", activeFolder < 0))
     {
         activeFolder = -1;
-        search[0] = '\0';
     }
 
     std::vector<int32_t> roots;
@@ -10539,7 +10546,7 @@ void DrawBrowserFolderPane(const std::vector<EditorApp::TextureBrowserFolder> &f
 
     for (int32_t root : roots)
     {
-        DrawBrowserFolderNode(folders, root, activeFolder, search);
+        DrawBrowserFolderNode(folders, root, activeFolder);
     }
 
     ImGui::EndChild();
@@ -10944,22 +10951,8 @@ void EditorApp::DrawTextureBrowser()
     if (ImGui::Begin("Texture Browser", &open,
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings))
     {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f), "TEXTURE BROWSER");
-        ImGui::SameLine();
         const std::string activeMod = ActiveModDisplayName(m_gamePath);
-        ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled("active mod: %s", activeMod.c_str());
-
-        const float closeWidth = EditorGuiFitButtonWidth("Close", 72.0f);
-        ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - closeWidth);
-
-        if (ImGui::Button("Close", ImVec2(closeWidth, 0.0f)))
-        {
-            action = 2;
-        }
-
-        ImGui::Separator();
 
         if (m_textureBrowserFocus)
         {
@@ -11004,7 +10997,7 @@ void EditorApp::DrawTextureBrowser()
         const float folderWidth = std::max(220.0f * scale, ImGui::GetContentRegionAvail().x * 0.30f);
 
         DrawBrowserFolderPane(m_textureBrowserFolders, folderWidth, contentHeight,
-                              m_textureBrowserFolder, m_textureBrowserSearch);
+                              m_textureBrowserFolder);
         ImGui::SameLine();
 
         const int32_t gridAction = DrawTextureBrowserGrid(visible, contentHeight);
@@ -11677,6 +11670,7 @@ void EditorApp::LoadLightsSession()
     }
 
     m_selectedEffect = -1;
+    m_mutedHeatShimmerEffect = -1;
     m_hoverEffect = -1;
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
@@ -11926,6 +11920,10 @@ void CollectRenderAndGlobalConfigEntries(const EditorRenderSettings &s, ConfigEn
         { "rt_volume_scatter", s.volumeScatter },
         { "rt_volume_ambient", s.volumeAmbient },
         { "rt_volume_far", s.volumeFar },
+        { "rt_subd_crease_angle", s.subdCreaseAngle },
+        { "rt_subd_phong", s.subdPhong },
+        { "rt_subd_lod_near", s.subdLodNear },
+        { "rt_subd_lod_far", s.subdLodFar },
     };
     for (const FPair &item : floats)
     {
@@ -11940,6 +11938,10 @@ void CollectRenderAndGlobalConfigEntries(const EditorRenderSettings &s, ConfigEn
     out.emplace_back("rt_framegen", std::to_string(s.frameGenMode));
     out.emplace_back("rt_framegen_async", s.frameGenAsync ? "1" : "0");
     out.emplace_back("rt_sharpen", std::to_string(s.sharpenMode));
+    out.emplace_back("rt_subd", s.subdEnabled ? "1" : "0");
+    out.emplace_back("rt_subd_scheme", std::to_string(s.subdScheme));
+    out.emplace_back("rt_subd_level", std::to_string(s.subdLevel));
+    out.emplace_back("rt_subd_baked_normals", s.subdBakedNormals ? "1" : "0");
     out.emplace_back("rt_shadowrays", std::to_string(s.shadowRays));
     out.emplace_back("rt_model_lights", s.modelLights ? "1" : "0");
     out.emplace_back("rt_level_lights", s.levelLights ? "1" : "0");
@@ -12718,6 +12720,7 @@ void EditorApp::DiscardSession()
     m_hoverLight = -1;
     m_hoverCustomLight = -1;
     m_selectedEffect = -1;
+    m_mutedHeatShimmerEffect = -1;
     m_hoverEffect = -1;
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
@@ -12855,6 +12858,7 @@ void EditorApp::ResetSession()
     m_hoverLight = -1;
     m_hoverCustomLight = -1;
     m_selectedEffect = -1;
+    m_mutedHeatShimmerEffect = -1;
     m_hoverEffect = -1;
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;

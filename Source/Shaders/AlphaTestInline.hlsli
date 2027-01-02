@@ -24,6 +24,10 @@
 #define ALPHA_INLINE_SHADOW_EPS (2.5e-4 * globalUniform.sceneUnitsPerHostUnit)
 #define ALPHA_INLINE_GLASS_SHADOW_MAX_SEGMENTS 3
 
+#ifndef QR_DIRECT_SPEC_SHADOW_MODE
+#define QR_DIRECT_SPEC_SHADOW_MODE 2u
+#endif
+
 // Single shared Private RayQuery object reused sequentially across inline traces in a shader
 // so drivers allocate one BVH traversal stack per workgroup instead of one per inlined call site.
 static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> g_q2InlineRayQuery;
@@ -70,6 +74,47 @@ float3 q2InlineGlassTransmissionInst(const ShGeometryInstance inst, const float2
     }
 
     return overlayTransmission * glassTransmissionFilter(tint, inst.materialColors[1].xyz, transparency);
+}
+
+// Opaque-only inline ray fast path for callers passing RAY_FLAG_FORCE_OPAQUE (zero cutout/glass/texture code).
+ShPayload traceInlineRayOpaque(
+    const float3 origin,
+    const float3 direction,
+    const uint extraFlags,
+    const uint cullMask,
+    const float tMin,
+    const float tMax,
+    out float outHitT)
+{
+    ShPayload payload;
+    resetPayload(payload);
+    outHitT = tMax;
+
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = tMin;
+    ray.TMax = tMax;
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(
+        topLevelAS,
+        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | extraFlags,
+        cullMask,
+        ray);
+    q.Proceed();
+
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        payload.baryCoords = q.CommittedTriangleBarycentrics();
+        payload.instIdAndIndex = packInstanceIdAndCustomIndex(
+            (int)q.CommittedInstanceIndex(), (int)q.CommittedInstanceID());
+        payload.geomAndPrimIndex = packGeometryAndPrimitiveIndex(
+            (int)q.CommittedGeometryIndex(), (int)q.CommittedPrimitiveIndex());
+        outHitT = q.CommittedRayT();
+    }
+
+    return payload;
 }
 
 ShPayload traceInlineRay(
@@ -410,8 +455,10 @@ float3 traceInlineShadowRay(uint surfInstCustomIndex, float3 start, float3 end, 
 
     float3 transmittance = (float3)1.0;
     const uint sceneFlags = globalUniform.sceneFeatureParams.x;
-    const bool hasGlass = (sceneFlags & uint(SCENE_FEATURE_HAS_GLASS)) != 0u;
-    const bool hasAlphaTested = (sceneFlags & uint(SCENE_FEATURE_HAS_ALPHA_TESTED)) != 0u;
+    const bool hasGlass = (QR_DIRECT_SPEC_SHADOW_MODE >= 2u) &&
+                          ((sceneFlags & uint(SCENE_FEATURE_HAS_GLASS)) != 0u);
+    const bool hasAlphaTested = (QR_DIRECT_SPEC_SHADOW_MODE >= 1u) &&
+                                ((sceneFlags & uint(SCENE_FEATURE_HAS_ALPHA_TESTED)) != 0u);
     if (!hasGlass && !hasAlphaTested)
     {
         g_q2InlineRayQuery.TraceRayInline(
@@ -505,8 +552,10 @@ float3 traceInlineShadowRayFull(uint surfInstCustomIndex, float3 start, float3 e
     const float tMinBase = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
     const float maxRayRange = max(globalUniform.rayLength, 16.0);
     const uint sceneFlags = globalUniform.sceneFeatureParams.x;
-    const bool hasGlass = (sceneFlags & uint(SCENE_FEATURE_HAS_GLASS)) != 0u;
-    const bool hasAlphaTested = (sceneFlags & uint(SCENE_FEATURE_HAS_ALPHA_TESTED)) != 0u;
+    const bool hasGlass = (QR_DIRECT_SPEC_SHADOW_MODE >= 2u) &&
+                          ((sceneFlags & uint(SCENE_FEATURE_HAS_GLASS)) != 0u);
+    const bool hasAlphaTested = (QR_DIRECT_SPEC_SHADOW_MODE >= 1u) &&
+                                ((sceneFlags & uint(SCENE_FEATURE_HAS_ALPHA_TESTED)) != 0u);
 
     if (!hasGlass && !hasAlphaTested)
     {

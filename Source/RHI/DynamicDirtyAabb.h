@@ -28,13 +28,12 @@
 //                  probes, CmGiUpscaleTemporal sets surfDirty on overlapping static surfaces) and
 //                  q2LightVolumeGetDirtyMinFrame (rejects WRC entries older than this frame).
 //              1 = + probe flush. q2LightVolumeIsProbeHistoryStale (w > 0.5): CmLightVolumeIntegrate
-//                  drops probe history (baseAlpha = 1.0) and LightVolumeShade skips stale previous-
-//                  volume multi-bounce radiance inside the swept box.
+//                  uses baseAlpha = 0.65 with smart flash-drop to 1.0 on sharp radiance drops.
 //              2 = + screen stale. q2LightVolumeIsScreenHistoryStale (w > 1.5): CmFinalGather and
 //                  CmIndirectSpecularSsrRt bypass the tier-1 previous-frame screen radiance cache /
-//                  SSR history, AND q2LightVolumeHasScreenStaleDirtyAabb forces the probe scheduler
-//                  onto cascade 0 globally for the whole frame (starving cascades 1..5 while any
-//                  mode-2 entry is live), so mode 2 is reserved for single-frame large jumps.
+//                  SSR history, LightVolumeShade suppresses multi-bounce radiance, and
+//                  RhiRtDirectPass schedules Cascade 0 -> Cascade 1 flushes across screen-stale
+//                  frames, so mode 2 is reserved for major flashes and large single-frame jumps.
 //   max.xyz  swept bounds + padding
 //   max.w    bit pattern 0: geometry entry, never a light tag. q2LightVolumeIsLightDirty requires
 //            asuint(max.w) != 0u, so dynamic-surface GI upscaling and muzzle-flash recovery
@@ -88,6 +87,11 @@ constexpr float kDynamicDirtyDynamicMinTranslation = 0.02f;
 constexpr float kDynamicDirtyInPlaceAabbShift = 0.25f;
 constexpr float kDynamicDirtyProbeFlushTranslation = 0.05f;
 constexpr float kDynamicDirtyScreenStaleTranslation = kDynamicDirtyCascade0Cell;
+// Minimum largest bounding-box face area (e1 * e2, m^2) for a non-brush dynamic mesh to act
+// as a world GI occluder (~0.35 m x 0.35 m). Smaller projectiles (nails, rockets, grenades,
+// casings/gibs) cannot meaningfully shadow 1 m LightVolume probes and must not evict WRC or
+// flush probes along their flight path.
+constexpr float kDynamicDirtyMinOccluderFaceArea = 0.12f;
 // Padding added to the swept bounds (metres).
 constexpr float kDynamicDirtyAabbPad = 0.5f;
 // Defensive half-extent used when a brush mover has no staging vertex data available (metres).
@@ -112,6 +116,8 @@ struct DynamicDirtyMotion
     float maxDisplacement = 0.0f;
     // max change of any of the 6 AABB face coordinates between previous and current pose, metres.
     float aabbShift = 0.0f;
+    // Largest bounding-box face area (e1 * e2) of the current pose, m^2 (defaults to 1.0 when constructed directly).
+    float maxFaceArea = 1.0f;
 };
 
 struct DynamicDirtyDecision
@@ -120,22 +126,8 @@ struct DynamicDirtyDecision
     float mode = kDynamicDirtyModeGeometry;
 };
 
-inline DynamicDirtyDecision ClassifyDynamicDirtyAabb(const DynamicDirtyMotion &motion, bool unmatchedFallback)
+inline DynamicDirtyDecision ClassifyMovedDynamicDirtyAabb(const DynamicDirtyMotion &motion)
 {
-    if (motion.kind == DynamicDirtyKind::FirstPerson)
-    {
-        return {};
-    }
-    if (!std::isfinite(motion.bulkTranslation) || !std::isfinite(motion.maxDisplacement) ||
-        !std::isfinite(motion.aabbShift))
-    {
-        return {};
-    }
-    if (!motion.hasPrevPose)
-    {
-        return { unmatchedFallback, kDynamicDirtyModeGeometry };
-    }
-
     if (motion.kind == DynamicDirtyKind::BrushMover)
     {
         if (motion.maxDisplacement >= kDynamicDirtyScreenStaleTranslation)
@@ -148,7 +140,6 @@ inline DynamicDirtyDecision ClassifyDynamicDirtyAabb(const DynamicDirtyMotion &m
         }
         return {};
     }
-
     if (motion.bulkTranslation >= kDynamicDirtyScreenStaleTranslation)
     {
         return { true, kDynamicDirtyModeScreenStale };
@@ -163,6 +154,29 @@ inline DynamicDirtyDecision ClassifyDynamicDirtyAabb(const DynamicDirtyMotion &m
         return { true, kDynamicDirtyModeGeometry };
     }
     return {};
+}
+
+inline DynamicDirtyDecision ClassifyDynamicDirtyAabb(const DynamicDirtyMotion &motion, bool unmatchedFallback)
+{
+    if (motion.kind == DynamicDirtyKind::FirstPerson)
+    {
+        return {};
+    }
+    if (!std::isfinite(motion.bulkTranslation) || !std::isfinite(motion.maxDisplacement) ||
+        !std::isfinite(motion.aabbShift) || !std::isfinite(motion.maxFaceArea))
+    {
+        return {};
+    }
+    if (motion.kind == DynamicDirtyKind::Dynamic &&
+        motion.maxFaceArea < kDynamicDirtyMinOccluderFaceArea)
+    {
+        return {};
+    }
+    if (!motion.hasPrevPose)
+    {
+        return { unmatchedFallback, kDynamicDirtyModeGeometry };
+    }
+    return ClassifyMovedDynamicDirtyAabb(motion);
 }
 
 inline float ClassifyDynamicDirtyAabbMode(const DynamicDirtyMotion &motion)
@@ -382,6 +396,19 @@ public:
                 shift = std::max(shift, std::fabs(poseMax[k] - prevPoseMax[k]));
             }
             motion.aabbShift = shift;
+        }
+        if (sampleCount > 0u)
+        {
+            float e[3] = {
+                std::max(0.0f, poseMax[0] - poseMin[0]),
+                std::max(0.0f, poseMax[1] - poseMin[1]),
+                std::max(0.0f, poseMax[2] - poseMin[2]),
+            };
+            std::sort(e, e + 3);
+            if (e[2] > 1e-4f)
+            {
+                motion.maxFaceArea = e[1] * e[2];
+            }
         }
         return motion;
     }
