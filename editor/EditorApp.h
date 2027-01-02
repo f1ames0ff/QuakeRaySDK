@@ -1261,6 +1261,7 @@ private:
     bool m_previewPanDragging = false;
     bool m_previewLight = true;
     bool m_previewAutoRotate = false;
+    bool m_previewSubdivide = false;
     bool m_previewIsolateModel = false;
     bool m_showDynamicLevelEntities = true;
     uint32_t m_levelEntityCategoryMask =

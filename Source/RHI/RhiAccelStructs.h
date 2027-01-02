@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -34,6 +35,7 @@
 #include "../ParticleProxies.h"
 #include "../VisibilityChunkGraph.h"
 #include "../VolumetricSmoke.h"
+#include "RhiSubdPass.h"
 
 namespace qray
 {
@@ -231,6 +233,7 @@ public:
     // uploads with QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT). Unlike a Create failure this is not
     // fatal for the frame - only the generated normals are lost.
     bool CreateVertexPreprocessing(const char *pShaderFolderPath);
+    RhiSubdPass *GetSubdPass() const noexcept { return subdPass.get(); }
     bool CreateVisibilityProbe(const char *pShaderFolderPath, nvrhi::IBindingLayout *pRayStatsLayout);
     void RecordVisibilityProbe(nvrhi::ICommandList *pCommandList,
                                uint32_t frameIndex,
@@ -1319,6 +1322,7 @@ private:
     std::vector<DirtyDynamicAabb> prevDynamicFrameAabbs;
     std::vector<std::array<float, 6>> prevDirtyDynamicAabbs;
     mutable std::vector<ShGeometryInstance> partitionedGeomInstScratch;
+    std::unique_ptr<RhiSubdPass> subdPass;
     mutable std::vector<int32_t> chunkMatchPrevScratch;
 
     VisibilityChunkGraph visibilityChunkGraph;

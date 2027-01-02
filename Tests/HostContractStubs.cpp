@@ -315,4 +315,19 @@ QrResult qrGetHdrDisplayStatus(QrInstance, QrHdrDisplayStatus *pStatus)
     return QR_SUCCESS;
 }
 
+QrResult qrSetSubdivisionParams(QrInstance, const QrSubdivisionParams *pParams)
+{
+    return pParams == nullptr ? QR_WRONG_ARGUMENT : QR_SUCCESS;
+}
+
+QrResult qrGetSubdivisionParams(QrInstance, QrSubdivisionParams *pParams)
+{
+    if (pParams == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    *pParams = {};
+    return QR_SUCCESS;
+}
+
 } // extern "C"

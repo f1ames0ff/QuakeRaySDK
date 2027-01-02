@@ -66,6 +66,14 @@ enum class EditorParticleMediumType : uint8_t
     Custom = 4,
 };
 
+enum class EditorSubdMode : uint8_t
+{
+    Inherit = 0,
+    Off = 1,
+    Loop = 2,
+    CatmullClark = 3,
+};
+
 // One colour-emissive block, the game's rt_emissive_t: a colour and the tone controls that work
 // for it alone. A block whose own keys are absent inherits the material-level ones, so what the
 // editor holds is always resolved.
@@ -276,6 +284,13 @@ struct EditorMaterialParams
     // path in EditorSceneRuntime rather than the ray-traced static BLAS so attached lights do
     // not cast self-shadows from it.
     bool forceRasterize = false;
+
+    // Model, stencil-based GPU surface subdivision overrides (explicit opt-in per material).
+    EditorSubdMode subdMode = EditorSubdMode::Inherit;
+    int32_t subdLevel = 0;            // 0 = inherit, 1..2
+    float subdCreaseAngle = 0.0f;     // 0 = inherit, < 0 = smooth all, > 0 = degrees
+    float subdPhong = -1.0f;          // < 0 = inherit, 0..1 explicit
+    int32_t subdBakedNormals = -1;    // -1 = inherit, 0 = off, 1 = on
 
     // Luma. `defaultEmission` scales emissive RME textures into HDR (up to 1000.0f) when `is_light`
     // (`luma`) or HDR `emissive_factor > 1` is active; 0.0f leaves legacy <= 1.0 RME textures at 1:1.

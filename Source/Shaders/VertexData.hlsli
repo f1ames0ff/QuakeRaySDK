@@ -287,7 +287,7 @@ ShTriangle makeTriangle(const ShVertex a, const ShVertex b, const ShVertex c)
     tr.layerTexCoord[2][0] = float3(a.texCoordLayer2U, b.texCoordLayer2U, c.texCoordLayer2U);
     tr.layerTexCoord[2][1] = float3(a.texCoordLayer2V, b.texCoordLayer2V, c.texCoordLayer2V);
 
-    tr.cluster = a.cluster;
+    tr.cluster = a.cluster & 0xFFFFu;
     tr.vertexColors[0] = a.packedColor;
     tr.vertexColors[1] = b.packedColor;
     tr.vertexColors[2] = c.packedColor;

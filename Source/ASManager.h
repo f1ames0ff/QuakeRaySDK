@@ -52,6 +52,7 @@ public:
         uint32_t baseIndex = UINT32_MAX;
         uint32_t indexCount = 0;
         bool     opaque = true;
+        bool     hasSubdBakedNormals = false;
         float    localMin[3] = {};
         float    localMax[3] = {};
         uint32_t generation = 0;
@@ -90,6 +91,7 @@ public:
         uint32_t                       baseIndex = UINT32_MAX;
         uint32_t                       vertexCount = 0;
         uint32_t                       indexCount = UINT32_MAX;
+        bool                           hasSubdBakedNormals = false;
         float                          localMin[3] = {};
         float                          localMax[3] = {};
     };
@@ -128,13 +130,20 @@ public:
         const QrGeometryUploadInfo &info,
         const rhi::DynamicDirtyLocalBounds *precomputedBounds,
         DynamicGeometryReservation &outReservation,
-        const VertexCollector::GeometryBounds *precomputedWorldBounds = nullptr);
+        const VertexCollector::GeometryBounds *precomputedWorldBounds = nullptr,
+        bool isGpuSubd = false);
     void PopulateDynamicGeometry(
         uint32_t frameIndex,
         const QrGeometryUploadInfo &info,
         std::span<const MaterialTextures, 3> materials,
         const DynamicGeometryReservation &reservation,
         bool waterNormalsPreSmoothed = false);
+    void PopulateDynamicGeometryGpuSubd(
+        uint32_t frameIndex,
+        const QrGeometryUploadInfo &info,
+        std::span<const MaterialTextures, 3> materials,
+        const DynamicGeometryReservation &reservation,
+        bool bakedNormalBasis);
     bool TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
                                  bool allowCacheMiss,
                                  float outLocalMin[3], float outLocalMax[3]);

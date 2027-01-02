@@ -312,7 +312,8 @@ bool qray::Scene::TryReserveDynamicUpload(
     uint32_t frameIndex,
     const QrGeometryUploadInfo &uploadInfo,
     const DynamicUploadBounds &bounds,
-    DynamicGeometryReservation &outReservation)
+    DynamicGeometryReservation &outReservation,
+    bool isGpuSubd)
 {
     if (isRecordingStatic)
     {
@@ -335,7 +336,7 @@ bool qray::Scene::TryReserveDynamicUpload(
     }
     if (!asManager->TryReserveDynamicGeometry(
             frameIndex, uploadInfo, pDirty, outReservation,
-            bounds.localInit ? &worldBounds : nullptr))
+            bounds.localInit ? &worldBounds : nullptr, isGpuSubd))
     {
         return false;
     }
@@ -361,6 +362,17 @@ void qray::Scene::PopulateDynamicUpload(
 {
     asManager->PopulateDynamicGeometry(
         frameIndex, uploadInfo, materials, reservation, waterNormalsPreSmoothed);
+}
+
+void qray::Scene::PopulateDynamicUploadGpuSubd(
+    uint32_t frameIndex,
+    const QrGeometryUploadInfo &uploadInfo,
+    std::span<const MaterialTextures, 3> materials,
+    const DynamicGeometryReservation &reservation,
+    bool bakedNormalBasis)
+{
+    asManager->PopulateDynamicGeometryGpuSubd(
+        frameIndex, uploadInfo, materials, reservation, bakedNormalBasis);
 }
 
 bool qray::Scene::TryQueueStaticLiquidUpload(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,

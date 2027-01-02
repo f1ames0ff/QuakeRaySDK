@@ -1883,6 +1883,7 @@ struct PreviewSectionUploadContext
     const std::function<bool(QrMaterial)> *hasMaterialEmission = nullptr;
     uint64_t baseUniqueId = 0x70000000u;
     uint64_t baseBackingUniqueId = 0x71000000u;
+    bool previewSubdivide = false;
 };
 
 struct PreviewSectionState
@@ -1932,7 +1933,8 @@ void UploadPreviewTracedSection(const PreviewSectionUploadContext &ctx,
     QrGeometryUploadInfo upload = {};
     upload.uniqueID = ctx.baseUniqueId + uint64_t(state.secIndex);
     upload.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT |
-                   (sec.hasAuthoredNormals ? 0u : QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
+                   (sec.hasAuthoredNormals ? 0u : QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT) |
+                   (ctx.previewSubdivide ? uint32_t(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT) : 0u);
     upload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
     upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON;
     upload.vertexCount = uint32_t(verts.size());
@@ -2387,6 +2389,7 @@ void EditorApp::UploadSinglePreviewAssemblySibling(const PreviewSiblingPoseConte
         &hasMaterialEmission,
         0x70800000ull + (uint64_t(partIdx & 0xFFu) << 12u),
         0x71800000ull + (uint64_t(partIdx & 0xFFu) << 12u),
+        m_previewSubdivide,
     };
     UploadPreviewModelSections(sibCtx, sibModel->frames[0].sections);
 }
@@ -2466,7 +2469,7 @@ void EditorApp::UploadPreviewMultiSectionModel(const ActivePreviewFrameState &fr
     const PreviewSectionUploadContext secCtx{
         m_instance, &m_previewModel, &pose, &cam, timeSeconds,
         &m_materials, cutoutBacking, &resolveMat, &resolveOverlayMat,
-        &hasMaterialEmission,
+        &hasMaterialEmission, 0x70000000u, 0x71000000u, m_previewSubdivide,
     };
     UploadPreviewModelSections(secCtx, *frameState.sections);
     if (m_editorMode == EditorMode::Material && m_materialTab == 1)
@@ -2503,7 +2506,8 @@ void EditorApp::UploadPreviewSingleMeshModel(const ActivePreviewFrameState &fram
 
     QrGeometryUploadInfo upload = {};
     upload.uniqueID = kPreviewModelUniqueId;
-    upload.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
+    upload.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT |
+                   (m_previewSubdivide ? uint32_t(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT) : 0u);
     upload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
     upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON;
     upload.vertexCount = uint32_t(verts.size());
@@ -11811,6 +11815,10 @@ void CollectRenderAndGlobalConfigEntries(const EditorRenderSettings &s, ConfigEn
         { "rt_volume_scatter", s.volumeScatter },
         { "rt_volume_ambient", s.volumeAmbient },
         { "rt_volume_far", s.volumeFar },
+        { "rt_subd_crease_angle", s.subdCreaseAngle },
+        { "rt_subd_phong", s.subdPhong },
+        { "rt_subd_lod_near", s.subdLodNear },
+        { "rt_subd_lod_far", s.subdLodFar },
     };
     for (const FPair &item : floats)
     {
@@ -11825,6 +11833,10 @@ void CollectRenderAndGlobalConfigEntries(const EditorRenderSettings &s, ConfigEn
     out.emplace_back("rt_framegen", std::to_string(s.frameGenMode));
     out.emplace_back("rt_framegen_async", s.frameGenAsync ? "1" : "0");
     out.emplace_back("rt_sharpen", std::to_string(s.sharpenMode));
+    out.emplace_back("rt_subd", s.subdEnabled ? "1" : "0");
+    out.emplace_back("rt_subd_scheme", std::to_string(s.subdScheme));
+    out.emplace_back("rt_subd_level", std::to_string(s.subdLevel));
+    out.emplace_back("rt_subd_baked_normals", s.subdBakedNormals ? "1" : "0");
     out.emplace_back("rt_shadowrays", std::to_string(s.shadowRays));
     out.emplace_back("rt_model_lights", s.modelLights ? "1" : "0");
     out.emplace_back("rt_level_lights", s.levelLights ? "1" : "0");

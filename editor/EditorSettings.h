@@ -368,6 +368,16 @@ struct EditorRenderSettings
     int32_t dtalModelMaxPolys = 8;         // rt_dtal_model_maxpolys
     int32_t dtalModelBudget = 512;         // rt_dtal_model_budget
 
+    // Stencil-based GPU surface subdivision (explicit upload flags only).
+    bool subdEnabled = true;               // rt_subd
+    int32_t subdScheme = 0;                // rt_subd_scheme (0=Loop, 1=Catmull-Clark)
+    int32_t subdLevel = 2;                 // rt_subd_level (0..2)
+    float subdCreaseAngle = 45.0f;         // rt_subd_crease_angle (0..180 deg)
+    float subdPhong = 0.25f;               // rt_subd_phong (0..1)
+    bool subdBakedNormals = false;         // rt_subd_baked_normals
+    float subdLodNear = 8.0f;              // rt_subd_lod_near (meters)
+    float subdLodFar = 22.0f;              // rt_subd_lod_far (meters)
+
     bool operator==(const EditorRenderSettings &) const = default;
 };
 
