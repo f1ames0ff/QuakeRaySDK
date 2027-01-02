@@ -836,7 +836,7 @@ bool WrapStaticGeometryBuffers(nvrhi::IDevice *pDevice,
                                const VertexCollector &staticCollector,
                                nvrhi::BufferHandle &outVertex,
                                nvrhi::BufferHandle &outIndex,
-                               const PrintFunction &print)
+                               const RhiAccelStructs::PrintFunction &print)
 {
     outVertex = pDevice->createHandleForNativeBuffer(
         nvrhi::ObjectTypes::VK_Buffer,

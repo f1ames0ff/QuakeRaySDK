@@ -1599,7 +1599,7 @@ struct GodRaysWarnState
 {
     bool &missingFramebuffers;
     bool &unexpectedSize;
-    const PrintFunction &print;
+    const RhiRtGodRaysPass::PrintFunction &print;
 };
 
 bool FetchAndValidateGodRaysImages(const GodRaysImageQuery &query,
