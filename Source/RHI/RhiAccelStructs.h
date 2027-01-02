@@ -756,6 +756,7 @@ private:
                                       uint32_t chunkCount);
     bool UploadChunkAabbBuffer(nvrhi::ICommandList *pCommandList);
     void RegisterChunkedStaticPreprocessSlots();
+    bool ComputeSecondaryFarChunkSplitActive(uint32_t frameIndex, uint32_t rayCullMaskWorld) const;
     void AppendStaticChunkInstances(uint32_t frameIndex,
                                     uint32_t rayCullMaskWorld,
                                     bool allowGeometryWithSkyFlag,

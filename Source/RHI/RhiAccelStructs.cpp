@@ -2647,6 +2647,56 @@ bool CanSplitFarStaticChunks(const FarChunkSplitInputs &in)
            (in.rayCullMaskWorld & INSTANCE_MASK_WORLD_0) != 0u;
 }
 
+struct StaticChunkInstanceParams
+{
+    uint32_t filter = 0u;
+    uint32_t globalGeomBase = 0u;
+    uint32_t chunkId = 0u;
+    bool hasAttachedOmm = false;
+    nvrhi::rt::IAccelStruct *blas = nullptr;
+};
+
+nvrhi::rt::InstanceDesc BuildStaticChunkInstanceDesc(
+    const StaticChunkInstanceParams &params,
+    const VkAccelerationStructureInstanceKHR &templateInst,
+    const StaticChunkSplitContext &splitCtx)
+{
+    nvrhi::rt::InstanceDesc inst;
+    std::memcpy(inst.transform, &templateInst.transform, sizeof(inst.transform));
+    const uint32_t baseFlags =
+        (templateInst.instanceCustomIndex & uint32_t(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) &
+        ~uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC);
+    inst.instanceID = baseFlags |
+                      uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK) |
+                      ((params.globalGeomBase & uint32_t(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK))
+                       << uint32_t(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT));
+    inst.instanceMask =
+        ShouldSplitChunkToWorld1(splitCtx, params.filter, templateInst.mask, params.chunkId)
+            ? uint32_t(INSTANCE_MASK_WORLD_1)
+            : templateInst.mask;
+    inst.instanceContributionToHitGroupIndex = templateInst.instanceShaderBindingTableRecordOffset;
+    inst.flags = static_cast<nvrhi::rt::InstanceFlags>(templateInst.flags);
+    ApplyOmmInstanceFlag(inst, params.filter, params.hasAttachedOmm);
+    inst.setBLAS(params.blas);
+    return inst;
+}
+
+bool StaticChunkInstanceLimitReached(size_t instanceCount,
+                                     bool &warnedOverflow,
+                                     const RhiAccelStructs::PrintFunction &print)
+{
+    if (instanceCount < MAX_TOTAL_TLAS_INSTANCES)
+    {
+        return false;
+    }
+    if (!warnedOverflow)
+    {
+        warnedOverflow = true;
+        print("Warning: RHI: TLAS chunk instance count exceeded MAX_TOTAL_TLAS_INSTANCES; clamping");
+    }
+    return true;
+}
+
 } // namespace
 
 void RhiAccelStructs::AppendPartitionedStaticInstances(const VkAccelerationStructureInstanceKHR &record,
@@ -4762,6 +4812,24 @@ void RhiAccelStructs::RegisterChunkedStaticPreprocessSlots()
     }
 }
 
+bool RhiAccelStructs::ComputeSecondaryFarChunkSplitActive(uint32_t frameIndex,
+                                                          uint32_t rayCullMaskWorld) const
+{
+    const bool hasStaticWorld1 = staticNonMovableFeatures.hasWorld1 || staticMovableFeatures.hasWorld1;
+    const bool hasDynamicWorld1 = frameIndex < MAX_FRAMES_IN_FLIGHT && dynamicFeatures[frameIndex].hasWorld1;
+    const VisibilityChunkDesc *chunks = visibilityChunkGraph.GetChunks();
+    const uint32_t chunkCount = visibilityChunkGraph.GetChunkCount();
+    const FarChunkSplitInputs splitInputs = {
+        hasStaticWorld1 || hasDynamicWorld1,
+        visibilityChunkGraph.IsCullingActive(),
+        hasLastVisibilityCamera,
+        lastVisibilityStaticGeneration == staticGeneration,
+        chunks != nullptr && chunkCount > 0u,
+        rayCullMaskWorld,
+    };
+    return CanSplitFarStaticChunks(splitInputs);
+}
+
 void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
                                                  uint32_t rayCullMaskWorld,
                                                  bool allowGeometryWithSkyFlag,
@@ -4777,25 +4845,18 @@ void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
         return;
     }
 
-    const VisibilityChunkDesc *chunks = visibilityChunkGraph.GetChunks();
-    const uint32_t chunkCount = visibilityChunkGraph.GetChunkCount();
-    const FarChunkSplitInputs splitInputs = {
-        staticNonMovableFeatures.hasWorld1 || staticMovableFeatures.hasWorld1 ||
-            (frameIndex < MAX_FRAMES_IN_FLIGHT && dynamicFeatures[frameIndex].hasWorld1),
-        visibilityChunkGraph.IsCullingActive(),
-        hasLastVisibilityCamera,
-        lastVisibilityStaticGeneration == staticGeneration,
-        chunks != nullptr && chunkCount > 0u,
-        rayCullMaskWorld,
-    };
-    const bool splitActive = CanSplitFarStaticChunks(splitInputs);
+    const bool splitActive = ComputeSecondaryFarChunkSplitActive(frameIndex, rayCullMaskWorld);
     if (frameIndex < MAX_FRAMES_IN_FLIGHT)
     {
         secondaryFarChunkSplitActive[frameIndex] = splitActive;
     }
     const float farDist = (performanceTier >= 1u) ? 48.0f : 64.0f;
     const StaticChunkSplitContext splitCtx = {
-        splitActive, lastCameraPos, chunks, chunkCount, farDist * farDist
+        splitActive,
+        lastCameraPos,
+        visibilityChunkGraph.GetChunks(),
+        visibilityChunkGraph.GetChunkCount(),
+        farDist * farDist,
     };
 
     VkAccelerationStructureInstanceKHR cachedTemplates[MAX_TOP_LEVEL_INSTANCE_COUNT] = {};
@@ -4807,41 +4868,20 @@ void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
         {
             continue;
         }
-        if (instances.size() >= MAX_TOTAL_TLAS_INSTANCES)
+        if (StaticChunkInstanceLimitReached(instances.size(), warnedInstanceOverflow, print))
         {
-            if (!warnedInstanceOverflow)
-            {
-                warnedInstanceOverflow = true;
-                print("Warning: RHI: TLAS chunk instance count exceeded MAX_TOTAL_TLAS_INSTANCES; clamping");
-            }
             break;
         }
-
         if (!TryResolveCachedFilterTemplate(chunk.filterId, chunk.filter, rayCullMaskWorld,
                                             allowGeometryWithSkyFlag, cachedTemplates, templateState))
         {
             continue;
         }
 
-        const VkAccelerationStructureInstanceKHR &templateInst = cachedTemplates[chunk.filterId];
-        nvrhi::rt::InstanceDesc inst;
-        std::memcpy(inst.transform, &templateInst.transform, sizeof(inst.transform));
-        const uint32_t baseFlags =
-            (templateInst.instanceCustomIndex & uint32_t(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) &
-            ~uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC);
-        inst.instanceID = baseFlags |
-                          uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK) |
-                          ((chunk.globalGeomBase & uint32_t(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK))
-                           << uint32_t(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT));
-        inst.instanceMask =
-            ShouldSplitChunkToWorld1(splitCtx, chunk.filter, templateInst.mask, chunk.chunkId)
-                ? uint32_t(INSTANCE_MASK_WORLD_1)
-                : templateInst.mask;
-        inst.instanceContributionToHitGroupIndex = templateInst.instanceShaderBindingTableRecordOffset;
-        inst.flags = static_cast<nvrhi::rt::InstanceFlags>(templateInst.flags);
-        ApplyOmmInstanceFlag(inst, chunk.filter, chunk.hasAttachedOmm);
-        inst.setBLAS(chunk.handle.Get());
-        instances.push_back(inst);
+        const StaticChunkInstanceParams instParams = {
+            chunk.filter, chunk.globalGeomBase, chunk.chunkId, chunk.hasAttachedOmm, chunk.handle.Get()
+        };
+        instances.push_back(BuildStaticChunkInstanceDesc(instParams, cachedTemplates[chunk.filterId], splitCtx));
         hasGlassInstances |= (chunk.filter & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) ==
                              uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
     }
