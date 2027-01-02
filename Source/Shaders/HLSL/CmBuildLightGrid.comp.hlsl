@@ -495,7 +495,6 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint heap[Q2_LIGHT_GRID_MAX_IDS_PER_CELL];
     uint heapCount = 0u;
     uint heapMin = 0u;
 
@@ -536,26 +535,26 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
 
                 if (heapCount < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL))
                 {
-                    heap[heapCount] = entry;
+                    gridIds[base + heapCount] = entry;
                     uint idx = heapCount;
                     heapCount++;
 
                     while (idx > 0u)
                     {
                         const uint parent = (idx - 1u) >> 1u;
-                        const uint parentVal = heap[parent];
-                        const uint curVal = heap[idx];
+                        const uint parentVal = gridIds[base + parent];
+                        const uint curVal = gridIds[base + idx];
                         if (parentVal <= curVal)
                         {
                             break;
                         }
-                        heap[parent] = curVal;
-                        heap[idx] = parentVal;
+                        gridIds[base + parent] = curVal;
+                        gridIds[base + idx] = parentVal;
                         idx = parent;
                     }
                     if (heapCount == uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL))
                     {
-                        heapMin = heap[0];
+                        heapMin = gridIds[base];
                     }
                 }
                 else if (entry <= heapMin)
@@ -568,7 +567,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
                     const uint evicted = heapMin;
                     q2StreamTailCandidate(evicted & 0xFFFFu, q2UnpackGridScore(evicted), cell, frameSeed,
                                           tailCount, tailWeightSum, tailSelectedIndex, tailSelectedScore);
-                    heap[0] = entry;
+                    gridIds[base] = entry;
 
                     uint root = 0u;
                     for (;;)
@@ -579,10 +578,10 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
                             break;
                         }
 
-                        uint childVal = heap[child];
+                        uint childVal = gridIds[base + child];
                         if (child + 1u < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL))
                         {
-                            const uint rightVal = heap[child + 1u];
+                            const uint rightVal = gridIds[base + child + 1u];
                             if (rightVal < childVal)
                             {
                                 child++;
@@ -590,17 +589,17 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
                             }
                         }
 
-                        const uint rootVal = heap[root];
+                        const uint rootVal = gridIds[base + root];
                         if (childVal >= rootVal)
                         {
                             break;
                         }
 
-                        heap[root] = childVal;
-                        heap[child] = rootVal;
+                        gridIds[base + root] = childVal;
+                        gridIds[base + child] = rootVal;
                         root = child;
                     }
-                    heapMin = heap[0];
+                    heapMin = gridIds[base];
                 }
             }
         }
@@ -618,9 +617,9 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
     for (uint sortEnd = heapCount; sortEnd > 1u; sortEnd--)
     {
         const uint heapLimit = sortEnd - 1u;
-        const uint minVal = heap[0];
-        heap[0] = heap[heapLimit];
-        heap[heapLimit] = minVal;
+        const uint minVal = gridIds[base];
+        gridIds[base] = gridIds[base + heapLimit];
+        gridIds[base + heapLimit] = minVal;
 
         uint root = 0u;
         for (;;)
@@ -630,23 +629,23 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
             {
                 break;
             }
-            uint childVal = heap[child];
+            uint childVal = gridIds[base + child];
             if (child + 1u < heapLimit)
             {
-                const uint rightVal = heap[child + 1u];
+                const uint rightVal = gridIds[base + child + 1u];
                 if (rightVal < childVal)
                 {
                     child++;
                     childVal = rightVal;
                 }
             }
-            const uint rootVal = heap[root];
+            const uint rootVal = gridIds[base + root];
             if (childVal >= rootVal)
             {
                 break;
             }
-            heap[root] = childVal;
-            heap[child] = rootVal;
+            gridIds[base + root] = childVal;
+            gridIds[base + child] = rootVal;
             root = child;
         }
     }
@@ -654,8 +653,11 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
     float fastMassSum = 0.0;
     for (uint i = 0u; i < heapCount; i++)
     {
-        fastMassSum += q2UnpackGridScore(heap[i]);
+        fastMassSum += q2UnpackGridScore(gridIds[base + i]);
     }
+
+    // Save smallest kept packed score|id before the CDF pass overwrites gridIds[base + i].
+    const uint smallestKeptEntry = gridIds[base + heapCount - 1u];
 
     const uint cdfBudget = (heapCount > 0u && heapCount <= 16383u) ? (16383u - heapCount) : 0u;
     const float invFastMassSum = (fastMassSum > 1e-12) ? (1.0 / fastMassSum) : 0.0;
@@ -665,7 +667,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
 
     for (uint i = 0u; i < heapCount; i++)
     {
-        const uint packed = heap[i];
+        const uint packed = gridIds[base + i];
         const float score = q2UnpackGridScore(packed);
         accumScore += score;
 
@@ -697,7 +699,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
         // heap is sorted descending: its last kept entry is the smallest one.
         uint poolBase;
         float poolTotal;
-        const uint poolCount = q2WriteGridTailPool(cell, tailCount, heap[heapCount - 1u], center,
+        const uint poolCount = q2WriteGridTailPool(cell, tailCount, smallestKeptEntry, center,
                                                    halfCell, cellScale,
                                                    poolBase, poolTotal);
         if (poolCount > 0u)

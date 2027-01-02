@@ -1008,6 +1008,8 @@ void qray::LightManager::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameInde
 
     regLightCount = 0;
     dirLightCount = 0;
+    frameLightTypeMask[frameIndex] = 0u;
+    frameHasProjectorLight[frameIndex] = false;
     lightShafts.clear();
 
     if (!g_arrayOverflowed)
@@ -1056,6 +1058,8 @@ void qray::LightManager::Reset()
 
         std::fill(prevToCurCpu[i].begin(), prevToCurCpu[i].end(), uint32_t(LIGHT_INDEX_NONE));
         prevToCurStagingDirty[i] = true;
+        frameLightTypeMask[i] = 0u;
+        frameHasProjectorLight[i] = false;
     }
 
     dtalMembersCpu.clear();
@@ -1182,6 +1186,15 @@ bool qray::LightManager::AddLightUnlocked(uint32_t frameIndex, uint64_t uniqueId
 
     const LightArrayIndex index = GetIndex(encodedLight);
     IncrementCount(encodedLight);
+    if (encodedLight.lightType < 32u)
+    {
+        frameLightTypeMask[frameIndex] |= (1u << encodedLight.lightType);
+    }
+    if ((encodedLight.lightType == LIGHT_TYPE_TEXTURED_AREA && encodedLight.projector > 0.5f) ||
+        (encodedLight.lightType == LIGHT_TYPE_DTAL_GROUP && encodedLight.data_2[3] > 0.5f))
+    {
+        frameHasProjectorLight[frameIndex] = true;
+    }
 
     auto *pDst = static_cast<ShLightEncoded *>(lightsBuffer->GetMapped(frameIndex));
     memcpy(&pDst[index.GetArrayIndex()], &encodedLight, sizeof(ShLightEncoded));
@@ -3608,6 +3621,29 @@ uint32_t qray::LightManager::GetLightCountPrev() const
 uint32_t qray::LightManager::DoesDirectionalLightExist() const
 {
     return dirLightCount > 0 ? 1 : 0;
+}
+
+bool qray::LightManager::HasAreaLights(uint32_t frameIndex) const
+{
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return false;
+    }
+    std::lock_guard<std::mutex> registryLock(registryMutex);
+    constexpr uint32_t kAreaMask = (1u << LIGHT_TYPE_TRIANGLE) |
+                                   (1u << LIGHT_TYPE_TEXTURED_AREA) |
+                                   (1u << LIGHT_TYPE_DTAL_GROUP);
+    return (frameLightTypeMask[frameIndex] & kAreaMask) != 0u;
+}
+
+bool qray::LightManager::HasProjectorLights(uint32_t frameIndex) const
+{
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return false;
+    }
+    std::lock_guard<std::mutex> registryLock(registryMutex);
+    return frameHasProjectorLight[frameIndex];
 }
 
 uint32_t qray::LightManager::GetLightIndexIgnoreFPVShadows(uint32_t frameIndex, uint64_t *pLightUniqueId) const

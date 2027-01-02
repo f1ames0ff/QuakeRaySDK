@@ -91,7 +91,7 @@ float3 evalUnderwaterBlur(
         const int2 tapCbPix = getCheckerboardPix(tapRenderPix);
 
         const float tapQ2D = framebufQ2ViewDepth_Sampled.Load(int3(tapCbPix, 0)).x;
-        const float tapDepthW = framebufDepthWorld_Sampled.Load(int3(tapCbPix, 0)).x;
+        const float tapDepthW = abs(framebufDepthWorld_Sampled.Load(int3(tapCbPix, 0)).x);
         const bool tapIsSky = !isfinite(tapDepthW) || tapDepthW <= 0.0 || tapDepthW > globalUniform.rayLength;
         bool tapIsFp = false;
         if (tapQ2D >= 0.0 && !tapIsSky)

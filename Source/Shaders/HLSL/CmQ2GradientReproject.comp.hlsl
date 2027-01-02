@@ -166,8 +166,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
 
         // Surface matching: cluster, depth and geometric normal similarity.
-        uint cluster_curr = framebufQ2Cluster.Load(p).x;
-        uint cluster_prev = framebufQ2Cluster_Prev_Sampled.Load(int3(pp, 0)).x;
+        uint cluster_curr = unpackQ2Cluster(framebufQ2Cluster.Load(p).x);
+        uint cluster_prev = unpackQ2Cluster(framebufQ2Cluster_Prev_Sampled.Load(int3(pp, 0)).x);
         float depth_curr = framebufQ2ViewDepth_Sampled.Load(int3(p, 0)).r;
         float depth_prev = framebufQ2ViewDepth_Prev_Sampled.Load(int3(pp, 0)).r;
         float3 geo_normal_curr = texelFetchNormalGeometry(p);

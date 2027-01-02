@@ -262,15 +262,22 @@ public:
     // TLAS or the framebuffers are missing, the uniform/vertex-data inputs are missing or in a
     // shape NVRHI's validation refuses, or a light buffer (or a staging buffer of a pending copy)
     // is missing.
-    void Render(nvrhi::ICommandList *pCommandList,
-                uint32_t frameIndex,
-                uint32_t frameId,
-                nvrhi::rt::IAccelStruct *pTopLevel,
-                nvrhi::IBuffer *pUniformBuffer,
-                const RhiRtPrimaryPass::VertexData &vertexData,
-                const Framebuffers *pFramebuffers,
-                uint32_t width,
-                uint32_t height);
+    struct RenderInputs
+    {
+        nvrhi::ICommandList *pCommandList = nullptr;
+        uint32_t frameIndex = 0u;
+        uint32_t frameId = 0u;
+        nvrhi::rt::IAccelStruct *pTopLevel = nullptr;
+        nvrhi::IBuffer *pUniformBuffer = nullptr;
+        const RhiRtPrimaryPass::VertexData *pVertexData = nullptr;
+        const Framebuffers *pFramebuffers = nullptr;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t restirMode = 2u;
+        uint32_t sceneFeatureFlags = 0xFFFFFFFFu;
+    };
+
+    void Render(const RenderInputs &inputs);
 
     // Drops every slot's image wraps and the sets over them, the per-slot TLAS/uniform/vertex sets
     // and the set-6 wraps and set, and retires them through the frame context's queue. The caller
@@ -367,7 +374,13 @@ private:
                               nvrhi::IBuffer *pUniformBuffer,
                               const RhiRtPrimaryPass::VertexData &vertexData);
     void DispatchDirectCompute(nvrhi::ICommandList *pCommandList, nvrhi::ComputeState &state,
-                               uint32_t width, uint32_t height) const;
+                               uint32_t frameIndex, uint32_t width, uint32_t height,
+                               uint32_t restirMode, uint32_t sceneFeatureFlags);
+    nvrhi::IComputePipeline *GetOrCreateDirectPipeline(uint32_t mode, uint32_t areaMode,
+                                                       uint32_t shadowMode, uint32_t hasSss);
+    nvrhi::IComputePipeline *GetOrCreateRestirInitialPipeline(uint32_t areaMode,
+                                                              uint32_t shadowMode,
+                                                              uint32_t hasSss);
     bool PrepareLightSet(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex);
     bool PrepareLightBuffersForFrameUnlocked(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                              uint32_t frameId, nvrhi::IBuffer *pUniformBuffer);
@@ -393,7 +406,8 @@ private:
     bool CreateLightingPipelines();
     bool BuildComputePipeline(const nvrhi::ShaderHandle &shader,
                               nvrhi::IBindingLayout *pSet1Layout,
-                              nvrhi::ComputePipelineHandle &outPipeline);
+                              nvrhi::ComputePipelineHandle &outPipeline,
+                              const char *pDebugName = "RhiRtDirectPass direct lighting");
     void CreateVolumeComputePipelines();
     void CreateVolumeTracePipeline();
     void CreateVolumeIntegratePipeline();
@@ -414,6 +428,7 @@ private:
                                 nvrhi::IBuffer *pUniformBuffer,
                                 const RhiRtPrimaryPass::VertexData &vertexData) const;
     void BarrierLightVolumeOutputs(nvrhi::ICommandList *pCommandList);
+    void BarrierLightVolumeBuffers(nvrhi::ICommandList *pCommandList, uint32_t mask);
 
     nvrhi::IDevice *device = nullptr;
     PrintFunction print;
@@ -458,7 +473,6 @@ private:
     nvrhi::BufferHandle lightVolumeHits;
     nvrhi::BufferHandle wrcActiveCells;
     nvrhi::BufferHandle wrcIndirectArgs;
-    nvrhi::BufferHandle wrcDispatchArgsBuf;
     nvrhi::BufferHandle lightVolumeLocalBuf;
     nvrhi::BufferHandle dirtyAabbsBuf;
     nvrhi::TextureHandle lightVolumeOctaColor;
@@ -535,9 +549,17 @@ private:
     uint32_t lightSetPreparedFrame[MAX_FRAMES_IN_FLIGHT] = {};
     bool lightSetPrepared[MAX_FRAMES_IN_FLIGHT] = {};
 
-    // The compute pipelines for direct lighting and its ReSTIR initial/temporal pass.
+    static constexpr uint32_t DIRECT_PIPELINE_VARIANT_COUNT = 54u; // 3 mode * 3 area * 3 shadow * 2 sss
+    static constexpr uint32_t RESTIR_INITIAL_VARIANT_COUNT = 18u;  // 3 area * 3 shadow * 2 sss
+
+    // The compute pipelines for direct lighting and its ReSTIR initial/temporal pass, plus lazy
+    // specialized variants keyed by ReSTIR mode, active light types, shadow flags, and SSS.
     nvrhi::ComputePipelineHandle pipeline;
     nvrhi::ComputePipelineHandle restirInitialPipeline;
+    nvrhi::ShaderHandle directShaders[DIRECT_PIPELINE_VARIANT_COUNT];
+    nvrhi::ComputePipelineHandle directPipelines[DIRECT_PIPELINE_VARIANT_COUNT];
+    nvrhi::ShaderHandle restirInitialShaders[RESTIR_INITIAL_VARIANT_COUNT];
+    nvrhi::ComputePipelineHandle restirInitialPipelines[RESTIR_INITIAL_VARIANT_COUNT];
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).
     Target targets[MAX_FRAMES_IN_FLIGHT];

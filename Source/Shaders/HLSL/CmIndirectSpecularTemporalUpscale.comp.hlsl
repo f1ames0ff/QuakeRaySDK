@@ -61,6 +61,11 @@ void preloadSpecFgTile(const uint3 groupID, const uint3 groupThreadID, const int
 {
     const int ly = int(groupThreadID.y);
     const int lx = int(groupThreadID.x);
+    if (step == 4 && (lx >= 6 || ly >= 6))
+    {
+        s_spFlagsReg[ly][lx] = uint2(0u, 0u);
+        return;
+    }
     const int2 minFg = (int2(groupID.xy) * 8) / step - int2(2, 2);
     const int2 tapFg = minFg + int2(lx, ly);
 
@@ -220,6 +225,12 @@ bool spEvalTap(const int2 regPix, const int2 localFg, const int step,
     }
 
     const int2 tapReg = int2(int(flagsReg.y & 0xFFFFu), int(flagsReg.y >> 16));
+    const float4 rawTap = s_spRaw[localFg.y][localFg.x];
+    if (rawTap.a < -1000.0)
+    {
+        return false;
+    }
+
     const float2 deltaPx = float2(regPix - tapReg);
     const float baseSigma = lerp(isFirstPerson ? 1.45 : 1.15, 3.20, smoothstep(0.01, 0.35, roughness)) * max(float(step) * 0.5, 1.0);
     const float anisoRatio = max(anisoParams.z, 1.0);
@@ -229,19 +240,19 @@ bool spEvalTap(const int2 regPix, const int2 localFg, const int step,
     const float dPerp = dot(deltaPx, anisoPerp);
     const float sigmaAlong = baseSigma * anisoRatio;
     const float sigmaPerp = baseSigma;
-    const float spatialW = exp(-0.5 * (
-        (dAlong * dAlong) / max(sigmaAlong * sigmaAlong, 0.25) +
-        (dPerp * dPerp) / max(sigmaPerp * sigmaPerp, 0.25)));
-    const float wPlane = exp(-square(tapPlaneErr / max(planeTol * 0.5, 1e-3)));
+    const float expArg =
+        -0.5 * ((dAlong * dAlong) / max(sigmaAlong * sigmaAlong, 0.25) +
+                (dPerp * dPerp) / max(sigmaPerp * sigmaPerp, 0.25)) -
+        square(tapPlaneErr / max(planeTol * 0.5, 1e-3)) -
+        square((tapRough - roughness) / max(0.08, 0.25 * roughness));
     const float wSpecNorm = pow(nDot, lerp(16.0, 2.5, smoothstep(0.02, 0.30, roughness)));
-    const float wRough = exp(-square((tapRough - roughness) / max(0.08, 0.25 * roughness)));
-    const float w = wPlane * wSpecNorm * spatialW * wRough;
+    const float w = exp(expArg) * wSpecNorm;
     if (w <= 1e-5)
     {
         return false;
     }
 
-    outTapSpec = s_spRaw[localFg.y][localFg.x];
+    outTapSpec = rawTap;
     outW = w;
     return true;
 }
@@ -276,6 +287,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
         return;
     }
 
+    const float2 metalRough = g_spMetallicRoughness.Load(int3(cbPix, 0)).xy;
+    const float roughness = metalRough.y;
+    if (metalRough.x <= 0.002 && roughness >= 0.795)
+    {
+        g_spOutSpecular[regPix] = (float4)0.0;
+        g_spOutMoments[regPix] = (float4)0.0;
+        return;
+    }
+
     const float3 surfNorm = decodeNormal(g_spNormal.Load(int3(cbPix, 0)).r);
     const float3 surfGeoNorm = decodeNormal(g_spNormalGeometry.Load(int3(cbPix, 0)).r);
     const float4 surfPosEnc = g_spSurfacePosition.Load(int3(cbPix, 0));
@@ -290,8 +310,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const bool isMovable = (instFlags & SURFACE_FLAG_MOVABLE) != 0u;
     const bool isFirstPerson = (instFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
     const bool isViewer = (instFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER)) != 0u;
-    const float2 metalRough = g_spMetallicRoughness.Load(int3(cbPix, 0)).xy;
-    const float roughness = metalRough.y;
     const float4 viewDirAndDist = g_spViewDirection.Load(int3(cbPix, 0));
     const float3 viewDir = (depthCurr > 0.0) ? primaryRayDir : safeNormalize(viewDirAndDist.xyz);
 

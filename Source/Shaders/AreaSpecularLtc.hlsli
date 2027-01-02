@@ -858,8 +858,11 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
     }
 
     const float groupSpan = max(2.0 * g.boundsRadius, 0.25);
-    const bool useFastLod = (surf.roughness > Q2_LTC_GLOSSY_MAX_ROUGHNESS) ||
-                            (dGroup > Q2_LTC_NEAR_SPAN_MULT * groupSpan);
+    const uint perfTier = q2GetPerfTier();
+    const float ltcMaxRough = (perfTier >= 2u) ? 0.22 : ((perfTier == 1u) ? 0.30 : Q2_LTC_GLOSSY_MAX_ROUGHNESS);
+    const float ltcSpanMult = (perfTier >= 2u) ? 1.8 : ((perfTier == 1u) ? 2.2 : Q2_LTC_NEAR_SPAN_MULT);
+    const bool useFastLod = (surf.roughness > ltcMaxRough) ||
+                            (dGroup > ltcSpanMult * groupSpan);
     const uint textureIndex = asuint(g.textureIndex);
     if (useFastLod)
     {
@@ -1081,13 +1084,13 @@ bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, con
         outSpecular *= q2EvalReachWindow(outRepDist, q2DecodeLightReach(encoded));
         return true;
     }
-    if (lt == LIGHT_TYPE_TRIANGLE)
+    if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && lt == LIGHT_TYPE_TRIANGLE)
     {
         outSpecular = q2EvalRepPointTriangleSpecular(surf, decodeAsTriangleLight(encoded), oneOverPdf, outRepDist);
         outSpecular *= q2EvalReachWindow(outRepDist, q2DecodeLightReach(encoded));
         return true;
     }
-    if (lt == LIGHT_TYPE_TEXTURED_AREA)
+    if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && lt == LIGHT_TYPE_TEXTURED_AREA)
     {
         if (encoded.projector > 0.5)
         {
@@ -1099,8 +1102,11 @@ bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, con
             encoded, unitN, uAxis, vAxis, boxCenter, halfU, halfV);
         const float panelSpan = 2.0 * max(halfU, halfV);
         const float dCenter = length(surf.position - boxCenter);
-        if (hasObb && (surf.roughness > Q2_LTC_GLOSSY_MAX_ROUGHNESS ||
-                       dCenter > Q2_LTC_NEAR_SPAN_MULT * max(panelSpan, 0.25)))
+        const uint perfTier = q2GetPerfTier();
+        const float ltcMaxRough = (perfTier >= 2u) ? 0.22 : ((perfTier == 1u) ? 0.30 : Q2_LTC_GLOSSY_MAX_ROUGHNESS);
+        const float ltcSpanMult = (perfTier >= 2u) ? 1.8 : ((perfTier == 1u) ? 2.2 : Q2_LTC_NEAR_SPAN_MULT);
+        if (hasObb && (surf.roughness > ltcMaxRough ||
+                       dCenter > ltcSpanMult * max(panelSpan, 0.25)))
         {
             const uint textureIndex = asuint(encoded.data_0.w);
             const float meanEmiss = encoded.data_1.w;
@@ -1138,7 +1144,7 @@ bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, con
         outSpecular *= q2EvalReachWindow(outRepDist, q2DecodeLightReach(encoded));
         return true;
     }
-    if (lt == LIGHT_TYPE_DTAL_GROUP)
+    if (QR_DIRECT_SPEC_AREA_LIGHTS != 0u && lt == LIGHT_TYPE_DTAL_GROUP)
     {
         bool handled = false;
         outSpecular = q2EvalDtalGroupLtcSpecular(

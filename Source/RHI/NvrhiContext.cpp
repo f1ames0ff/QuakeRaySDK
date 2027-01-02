@@ -172,10 +172,20 @@ void NvrhiContext::LogCapabilities() const
     Print(buf);
 
     snprintf(buf, sizeof(buf) / sizeof(buf[0]),
-        "NVRHI: shader specializations %s\n",
-        device->queryFeatureSupport(nvrhi::Feature::ShaderSpecializations) ? "yes" : "no");
+        "NVRHI: shader specializations %s; opacity micromap %s\n",
+        device->queryFeatureSupport(nvrhi::Feature::ShaderSpecializations) ? "yes" : "no",
+        SupportsOpacityMicromap() ? "yes" : "no");
 
     Print(buf);
+}
+
+bool NvrhiContext::SupportsOpacityMicromap() const
+{
+#ifdef NVRHI_VULKAN_OMM_PATCHED
+    return device != nullptr && device->queryFeatureSupport(nvrhi::Feature::RayTracingOpacityMicromap);
+#else
+    return false;
+#endif
 }
 
 void NvrhiContext::Print(const char *pMessage) const

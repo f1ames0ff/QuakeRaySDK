@@ -1,0 +1,103 @@
+diff --git a/include/nvrhi/vulkan.h b/include/nvrhi/vulkan.h
+--- a/include/nvrhi/vulkan.h
++++ b/include/nvrhi/vulkan.h
+@@ -24,6 +24,8 @@
+ 
+ #include <vulkan/vulkan.h>
+ #include <nvrhi/nvrhi.h>
++
++#define NVRHI_VULKAN_OMM_PATCHED 1
+ 
+ namespace nvrhi 
+ {
+diff --git a/src/vulkan/vulkan-buffer.cpp b/src/vulkan/vulkan-buffer.cpp
+--- a/src/vulkan/vulkan-buffer.cpp
++++ b/src/vulkan/vulkan-buffer.cpp
+@@ -70,10 +70,18 @@
+             usageFlags |= vk::BufferUsageFlagBits::eStorageTexelBuffer;
+ 
+         if (desc.isAccelStructBuildInput)
++        {
+             usageFlags |= vk::BufferUsageFlagBits::eAccelerationStructureBuildInputReadOnlyKHR;
++            if (m_Context.extensions.EXT_opacity_micromap)
++                usageFlags |= vk::BufferUsageFlagBits::eMicromapBuildInputReadOnlyEXT;
++        }
+ 
+         if (desc.isAccelStructStorage)
++        {
+             usageFlags |= vk::BufferUsageFlagBits::eAccelerationStructureStorageKHR;
++            if (m_Context.extensions.EXT_opacity_micromap)
++                usageFlags |= vk::BufferUsageFlagBits::eMicromapStorageEXT;
++        }
+ 
+         if (desc.isShaderBindingTable)
+             usageFlags |= vk::BufferUsageFlagBits::eShaderBindingTableKHR;
+diff --git a/src/vulkan/vulkan-raytracing.cpp b/src/vulkan/vulkan-raytracing.cpp
+--- a/src/vulkan/vulkan-raytracing.cpp
++++ b/src/vulkan/vulkan-raytracing.cpp
+@@ -162,10 +164,14 @@
+             {
+                 OpacityMicromap* om = checked_cast<OpacityMicromap*>(srct.opacityMicromap);
+ 
++                const bool hasIndexBuffer = (srct.ommIndexBuffer != nullptr);
+                 dstOmm
+-                    .setIndexType(srct.ommIndexFormat == Format::R16_UINT ? vk::IndexType::eUint16 : vk::IndexType::eUint32)
+-                    .setIndexBuffer(getMutableBufferAddress(srct.ommIndexBuffer, srct.ommIndexBufferOffset).deviceAddress)
+-                    .setIndexStride(srct.ommIndexFormat == Format::R16_UINT ? 2 : 4)
++                    .setIndexType(!hasIndexBuffer ? vk::IndexType::eNoneKHR
++                        : (srct.ommIndexFormat == Format::R16_UINT ? vk::IndexType::eUint16 : vk::IndexType::eUint32))
++                    .setIndexBuffer(hasIndexBuffer
++                        ? getMutableBufferAddress(srct.ommIndexBuffer, srct.ommIndexBufferOffset).deviceAddress
++                        : 0)
++                    .setIndexStride(!hasIndexBuffer ? 0 : (srct.ommIndexFormat == Format::R16_UINT ? 2 : 4))
+                     .setBaseTriangle(0)
+                     .setPUsageCounts(GetAsVkOpacityMicromapUsageCounts(srct.pOmmUsageCounts))
+                     .setUsageCountsCount(srct.numOmmUsageCounts)
+@@ -302,7 +307,7 @@
+         BufferDesc bufferDesc;
+         bufferDesc.canHaveUAVs = true;
+         bufferDesc.byteSize = buildSize.micromapSize;
+-        bufferDesc.initialState = ResourceStates::AccelStructBuildBlas;
++        bufferDesc.initialState = ResourceStates::OpacityMicromapWrite;
+         bufferDesc.keepInitialState = true;
+         bufferDesc.isAccelStructStorage = true;
+         bufferDesc.debugName = desc.debugName;
+@@ -314,8 +319,7 @@
+         auto create = vk::MicromapCreateInfoEXT()
+             .setType(vk::MicromapTypeEXT::eOpacityMicromap)
+             .setBuffer(buffer->buffer)
+-            .setSize(buildSize.micromapSize)
+-            .setDeviceAddress(getMutableBufferAddress(buffer, 0).deviceAddress);
++            .setSize(buildSize.micromapSize);
+ 
+         om->opacityMicromap = m_Context.device.createMicromapEXTUnique(create, m_Context.allocationCallbacks);
+         return rt::OpacityMicromapHandle::Create(om);
+@@ -429,6 +433,9 @@
+             // Clear only the triangles' data, because the other types' data is aliased to triangles (verified above)
+             geometry.geometryData.triangles.indexBuffer = nullptr;
+             geometry.geometryData.triangles.vertexBuffer = nullptr;
++            geometry.geometryData.triangles.opacityMicromap = nullptr;
++            geometry.geometryData.triangles.ommIndexBuffer = nullptr;
++            geometry.geometryData.triangles.pOmmUsageCounts = nullptr;
+         }
+ 
+         return rt::AccelStructHandle::Create(as);
+@@ -687,7 +694,8 @@
+             uint64_t currentVersion = MakeVersion(m_CurrentCmdBuf->recordingID, m_CommandListParameters.queueType, false);
+ 
+             bool allocated = m_ScratchManager->suballocateBuffer(buildSize.buildScratchSize, &scratchBuffer, &scratchOffset, nullptr,
+-                currentVersion, m_Context.accelStructProperties.minAccelerationStructureScratchOffsetAlignment);
++                currentVersion, std::max<uint64_t>(
++                    m_Context.accelStructProperties.minAccelerationStructureScratchOffsetAlignment, 256ull));
+ 
+             if (!allocated)
+             {
+@@ -745,6 +753,8 @@
+                         requireBufferState(srct.indexBuffer, nvrhi::ResourceStates::AccelStructBuildInput);
+                     if (srct.vertexBuffer)
+                         requireBufferState(srct.vertexBuffer, nvrhi::ResourceStates::AccelStructBuildInput);
++                    if (srct.ommIndexBuffer)
++                        requireBufferState(srct.ommIndexBuffer, nvrhi::ResourceStates::AccelStructBuildInput);
+                     if (OpacityMicromap* om = checked_cast<OpacityMicromap*>(srct.opacityMicromap))
+                         requireBufferState(om->dataBuffer, nvrhi::ResourceStates::AccelStructBuildInput);
+                 }

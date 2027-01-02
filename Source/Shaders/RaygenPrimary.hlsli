@@ -339,7 +339,7 @@ void storeQ2GBuffer(
     {
         framebufQ2FogAccum[pix]             = fogAccum;
     }
-    framebufQ2Cluster[pix]                  = (uint4)cluster;
+    framebufQ2Cluster[pix]                  = (uint4)packQ2Cluster(cluster);
 }
 
 #if !defined(RAYGEN_PRIMARY_SHADER)
@@ -420,7 +420,6 @@ void storeSky(
     imageStoreNormal(                       pix, (float3)0.0);
     imageStoreNormalGeometry(               pix, (float3)0.0);
     framebufMetallicRoughness[pix]          = (float4)0.0;
-    framebufDepthWorld[pix]                 = (float4)(globalUniform.rayLength * 2.0);
     framebufMotion[pix]                     = float4(m, 0.0, 0.0);
     framebufSurfacePosition[pix]            = (float4)SURFACE_POSITION_INCORRECT;
     framebufVisibilityBuffer[pix]           = uint4(UINT32_MAX, UINT32_MAX, 0u, 0u);
@@ -431,7 +430,7 @@ void storeSky(
         imageStoreAcidFogRT(getRegularPixFromCheckerboardPix(pix), (float3)0.0);
     }
 #if defined(RAYGEN_PRIMARY_SHADER)
-    framebufPrimaryToReflRefr[pix]          = uint4(0, 0, PORTAL_INDEX_NONE, 0);
+    framebufPrimaryToReflRefr[pix]          = uint4(0u, packPrimaryPortalAndEmis(PORTAL_INDEX_NONE, 0u), 0u, 0u);
     framebufDepthGrad[pix]                  = (float4)0.0;
     framebufDepthNdc[getRegularPixFromCheckerboardPix(pix)] = (float4)clamp(firstHitDepthNDC, 0.0, 1.0);
     framebufMotionDlss[getRegularPixFromCheckerboardPix(pix)] = float4(getMotionVectorForUpscaler(m), 0.0, 0.0);
@@ -740,7 +739,6 @@ bool q2ProcessPrimaryPixel(const int2 regularPix)
     imageStoreNormal(                       pix, h.normal);
     imageStoreNormalGeometry(               pix, h.normalGeom);
     framebufMetallicRoughness[pix]          = float4(h.metallic, h.roughness, 0, 0);
-    framebufDepthWorld[pix]                 = (float4)firstHitDepthLinear;
     float depthGrad = length(gradDepth.xy);
     if (globalUniform.q2DepthGradMode != 0u)
     {
@@ -753,7 +751,7 @@ bool q2ProcessPrimaryPixel(const int2 regularPix)
     framebufViewDirection[pix]              = float4(cameraRayDir, 0.0);
     framebufThroughput[pix]                 = float4(throughput, 0.0);
 
-    framebufPrimaryToReflRefr[pix]          = uint4(h.geometryInstanceFlags, primaryPayload.instIdAndIndex, h.portalIndex, emissionBlendCode);
+    framebufPrimaryToReflRefr[pix]          = uint4(h.geometryInstanceFlags, packPrimaryPortalAndEmis(h.portalIndex, emissionBlendCode), 0u, 0u);
 
     framebufDepthNdc[getRegularPixFromCheckerboardPix(pix)] = (float4)clamp(firstHitDepthNDC, 0.0, 1.0);
     framebufMotionDlss[getRegularPixFromCheckerboardPix(pix)] = float4(getMotionVectorForUpscaler(motionCurToPrev), 0.0, 0.0);
@@ -880,17 +878,17 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         return;
     }
 
-    const uint4 primaryToReflRefrRaw = framebufPrimaryToReflRefr.Load(pix);
-    const uint3 primaryToReflRefrBuf = primaryToReflRefrRaw.rgb;
+    const uint2 primaryToReflRefrRaw = framebufPrimaryToReflRefr.Load(pix).xy;
+    const uint primaryFlags = primaryToReflRefrRaw.x;
+    const uint primaryPortalIndex = unpackPrimaryPortalIndex(primaryToReflRefrRaw.y);
 
 
     if (globalUniform.reflRefrEarlyOut != 0u)
     {
-        const uint primaryFlags = primaryToReflRefrBuf.r;
         bool primaryNeedsReflRefr =
             ((reflRefrEnableWater != 0u) && (primaryFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID)) != 0) ||
             ((reflRefrEnableGlass != 0u) && (primaryFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0) ||
-            ((reflRefrEnablePortals != 0u) && isPortalFromFlags(primaryFlags) && primaryToReflRefrBuf.b != PORTAL_INDEX_NONE);
+            ((reflRefrEnablePortals != 0u) && isPortalFromFlags(primaryFlags) && primaryPortalIndex != PORTAL_INDEX_NONE);
         if (!primaryNeedsReflRefr && (primaryFlags & GEOM_INST_FLAG_REFLECT) != 0)
         {
             primaryNeedsReflRefr = framebufMetallicRoughness.Load(pix).g < globalUniform.minRoughness;
@@ -915,8 +913,8 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     h.albedo                            = primAlbedoEnc.rgb;
     h.cavityOcclusion                   = primAlbedoEnc.a;
     h.hitPosition                       = framebufSurfacePosition.Load(pix).xyz;
-    h.geometryInstanceFlags             = primaryToReflRefrBuf.r;
-    h.portalIndex                       = primaryToReflRefrBuf.b;
+    h.geometryInstanceFlags             = primaryFlags;
+    h.portalIndex                       = primaryPortalIndex;
     h.normalGeom                        = decodeNormal(framebufNormalGeometry.Load(pix).r);
     h.normal                            = decodeNormal(framebufNormal.Load(pix).r);
     h.metallic                          = framebufMetallicRoughness.Load(pix).r;
@@ -924,14 +922,14 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     const float3  motionBuf             = framebufMotion.Load(pix).rgb;
     float2        motionCurToPrev         = motionBuf.rg;
     float         motionDepthLinearCurToPrev = motionBuf.b;
-    const float   firstHitDepthLinear     = framebufDepthWorld.Load(pix).r;
+    const float   firstHitDepthLinear     = abs(framebufQ2ViewDepth.Load(pix).r);
     float3        screenEmission          = decodeE5B9G9R9(framebufScreenEmisRT.Load(getRegularPixFromCheckerboardPix(pix)).r);
-    uint          pathEmisBlendCode       = primaryToReflRefrRaw.a;
+    uint          pathEmisBlendCode       = unpackPrimaryEmisBlendCode(primaryToReflRefrRaw.y);
     float         pathEmisBestLum         = getLuminance(screenEmission);
     float3        acidFog                 = decodeE5B9G9R9(framebufAcidFogRT.Load(getRegularPixFromCheckerboardPix(pix)).r);
     float3        throughput              = framebufThroughput.Load(pix).rgb;
     ShPayload currentPayload;
-    currentPayload.instIdAndIndex       = primaryToReflRefrBuf.g;
+    currentPayload.instIdAndIndex       = framebufVisibilityBuffer.Load(pix).r;
 
     const float4 q2BaseColor              = framebufQ2BaseColor.Load(pix);
     /* The channel carries the primary surface's glass transparency (written by
@@ -973,7 +971,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     float3 refrHitPosition = h.hitPosition;
 
     propagateRayCone(rayCone, firstHitDepthLinear);
-    h.cluster = framebufQ2Cluster[pix].r;
+    h.cluster = unpackQ2Cluster(framebufQ2Cluster[pix].r);
     const uint rawCustomIdx = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y;
     const uint directDynamicFlag =
         ((rawCustomIdx & uint(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM)) != 0u) ? uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) : 0u;
@@ -1957,7 +1955,6 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     imageStoreNormal(                       pix, h.normal);
     imageStoreNormalGeometry(               pix, h.normalGeom);
     framebufMetallicRoughness[pix]          = float4(h.metallic, h.roughness, 0, 0);
-    framebufDepthWorld[pix]                 = (float4)fullPathLength;
     if (pathReachedRefraction)
     {
         const float4 refrClipPos = mul(mul(globalUniform.projection, globalUniform.view), float4(refrHitPosition, 1.0));
@@ -1979,7 +1976,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     framebufSurfacePosition[pix]            = float4(h.hitPosition, asfloat(h.instCustomIndex));
     framebufVisibilityBuffer[pix]           = packVisibilityBuffer(currentPayload);
     framebufViewDirection[pix]              = float4(rayDir, 0.0);
-    framebufPrimaryToReflRefr[pix]          = uint4(primaryToReflRefrBuf, pathEmisBlendCode);
+    framebufPrimaryToReflRefr[pix]          = uint4(primaryFlags, packPrimaryPortalAndEmis(primaryPortalIndex, pathEmisBlendCode), 0u, 0u);
     framebufThroughput[pix]                 = float4(throughput, (wasSplit ? 1.0 : -1.0) * (1.0 + float(currentRayMedia)));
 
     storeQ2GBuffer(pix, h.albedo, h.transparency, h.glassParams, h.glassColor, h.subsurface, h.metallic, h.roughness,

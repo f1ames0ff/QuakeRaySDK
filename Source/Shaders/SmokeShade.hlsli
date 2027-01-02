@@ -42,7 +42,7 @@ float smokeErosion(const SmokeField f, const float age01, const SmokeLook look)
 float smokeDepthFade(const float3 worldPos, const float4 fragCoord)
 {
     const int2 cbPix     = getCheckerboardPix(int2(fragCoord.xy));
-    const float sceneDist = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r;
+    const float sceneDist = abs(framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r);
     const float dist      = length(worldPos - globalUniform.cameraPosition.xyz);
 
     return saturate((sceneDist - dist) / SMOKE_DEPTH_FADE);

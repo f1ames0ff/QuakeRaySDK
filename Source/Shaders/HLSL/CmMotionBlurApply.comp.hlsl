@@ -72,7 +72,7 @@ float cylinderWeight(const float distPx, const float speedPx)
 
 float loadCleanDepth(const int2 renderPix)
 {
-    const float d = framebufDepthWorld_Sampled.Load(int3(getCheckerboardPix(renderPix), 0)).r;
+    const float d = abs(framebufDepthWorld_Sampled.Load(int3(getCheckerboardPix(renderPix), 0)).r);
     if (!isfinite(d) || d <= 0.0)
     {
         return globalUniform.rayLength * 2.0;

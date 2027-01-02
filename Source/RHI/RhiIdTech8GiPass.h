@@ -51,6 +51,7 @@ public:
     static constexpr uint32_t MAX_HIZ_MIPS = 7u;
     static constexpr uint32_t MAX_HIZ_BATCH_MIPS = 4u;
     static constexpr uint32_t MAX_SCREEN_RADIANCE_MIPS = 6u;
+    static constexpr uint32_t MAX_RADIANCE_BATCH_MIPS = 4u;
     static constexpr uint32_t MAX_WRC_WARMUP_CELLS = 8192u;
     static constexpr uint32_t WRC_WARMUP_CELL_STRIDE = 32u;
 
@@ -291,7 +292,6 @@ private:
 
     nvrhi::BufferHandle wrcWarmupCells;
     nvrhi::BufferHandle wrcWarmupIndirectArgs;
-    nvrhi::BufferHandle wrcWarmupDispatchArgsBuf;
     nvrhi::BindingSetHandle wrcWarmupPrepSet;
     nvrhi::BindingSetHandle wrcWarmupShadeSet;
 
@@ -299,6 +299,7 @@ private:
     nvrhi::TextureHandle fallbackBlackUIntTex;
     nvrhi::TextureHandle fallbackHiZTex;
     nvrhi::TextureHandle dummyHiZUavTex;
+    nvrhi::TextureHandle dummyRadianceUavTex;
     nvrhi::TextureHandle fallbackSsdoTex;
     nvrhi::TextureHandle fallbackZeroRgTex;
     nvrhi::SamplerHandle ssdoLinearSampler;

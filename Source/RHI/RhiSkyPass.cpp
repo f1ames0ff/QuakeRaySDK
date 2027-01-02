@@ -71,10 +71,9 @@ constexpr uint32_t WORLD_FRAMEBUFFERS_SRV_OFFSET = ShFramebuffers_Count;
 constexpr uint32_t WORLD_FRAMEBUFFERS_UAV_OFFSET = 0;
 constexpr uint32_t WORLD_FRAMEBUFFERS_SAMPLER_OFFSET = ShFramebuffers_Count * 2;
 
-// FB_IMAGE_INDEX_PRIMARY_TO_REFL_REFR is VK_FORMAT_R32G32B32A32_UINT (ShaderCommonCFramebuf.cpp:34),
-// which the pinned NVRHI maps to this format (vulkan-constants.cpp:87). Both the real wrap and the
-// dummy use it.
-constexpr nvrhi::Format WORLD_STORAGE_FORMAT = nvrhi::Format::RGBA32_UINT;
+// FB_IMAGE_INDEX_PRIMARY_TO_REFL_REFR is VK_FORMAT_R32G32_UINT,
+// which NVRHI maps to Format::RG32_UINT. Both the real wrap and the dummy use it.
+constexpr nvrhi::Format WORLD_STORAGE_FORMAT = nvrhi::Format::RG32_UINT;
 
 // The blobs declare an 88-byte fragment block: color at offset 64, textureIndex at 80 and
 // emissionTextureIndex at 84, with no member after them (GLSL/RsSky.frag:32-37 and the

@@ -729,7 +729,7 @@ struct ShVisibilityChunkAabb
 [[vk::binding(22, DESC_SET_FRAMEBUFFERS), vk::image_format("rg32ui")]] RWTexture2D<uint4> framebufVisibilityBuffer_Prev;
 [[vk::binding(23, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufViewDirection;
 [[vk::binding(24, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufViewDirection_Prev;
-[[vk::binding(25, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32ui")]] RWTexture2D<uint4> framebufPrimaryToReflRefr;
+[[vk::binding(25, DESC_SET_FRAMEBUFFERS), vk::image_format("rg32ui")]] RWTexture2D<uint4> framebufPrimaryToReflRefr;
 [[vk::binding(26, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufThroughput;
 [[vk::binding(27, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufPreFinal;
 #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
@@ -835,8 +835,8 @@ struct ShVisibilityChunkAabb
 [[vk::binding(120, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2TaaHistory_Prev;
 [[vk::binding(121, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2RngSeed;
 [[vk::binding(122, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2RngSeed_Prev;
-[[vk::binding(123, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2Cluster;
-[[vk::binding(124, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2Cluster_Prev;
+[[vk::binding(123, DESC_SET_FRAMEBUFFERS), vk::image_format("r16ui")]] RWTexture2D<uint4> framebufQ2Cluster;
+[[vk::binding(124, DESC_SET_FRAMEBUFFERS), vk::image_format("r16ui")]] RWTexture2D<uint4> framebufQ2Cluster_Prev;
 [[vk::binding(125, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2GlassFilter;
 [[vk::binding(126, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2GlassFilter_Prev;
 [[vk::binding(127, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2GlassReflection;

@@ -172,7 +172,11 @@ float3 getHitInfoAlbedoOnly(ShPayload pl)
     unpackInstanceIdAndCustomIndex(pl.instIdAndIndex, instanceId, instCustomIndex);
     unpackGeometryAndPrimitiveIndex(pl.geomAndPrimIndex, geomIndex, primIndex);
 
+#if defined(HITINFO_INL_INDIR)
+    const ShTriangle tr = getTriangleCompact(instanceId, instCustomIndex, geomIndex, primIndex);
+#else
     const ShTriangle tr = getTriangle(instanceId, instCustomIndex, geomIndex, primIndex);
+#endif
 
     const float2 inBaryCoords = pl.baryCoords;
     const float3 baryCoords = float3(1.0f - inBaryCoords.x - inBaryCoords.y, inBaryCoords.x, inBaryCoords.y);
@@ -220,7 +224,7 @@ void getCompactHitSurfaceBasicEx(
 
     isSky = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0;
 
-    const ShTriangle tr = getTriangle(instanceId, instCustomIndex, geomIndex, primIndex);
+    const ShTriangle tr = getTriangleCompact(instanceId, instCustomIndex, geomIndex, primIndex);
     const float3 bary = float3(1.0 - baryCoords.x - baryCoords.y, baryCoords.x, baryCoords.y);
     hitPos = mul(tr.positions, bary);
     cluster = tr.cluster;
@@ -713,7 +717,11 @@ ShHitInfo getHitInfoBounce(
     unpackInstanceIdAndCustomIndex(pl.instIdAndIndex, instanceId, instCustomIndex);
     unpackGeometryAndPrimitiveIndex(pl.geomAndPrimIndex, geomIndex, primIndex);
 
+#if defined(HITINFO_INL_INDIR)
+    const ShTriangle tr = getTriangleCompact(instanceId, instCustomIndex, geomIndex, primIndex);
+#else
     const ShTriangle tr = getTriangle(instanceId, instCustomIndex, geomIndex, primIndex);
+#endif
 
     const float2 inBaryCoords = pl.baryCoords;
     const float3 baryCoords = float3(1.0f - inBaryCoords.x - inBaryCoords.y, inBaryCoords.x, inBaryCoords.y);

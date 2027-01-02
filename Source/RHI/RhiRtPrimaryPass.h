@@ -174,6 +174,7 @@ public:
                                     nvrhi::ICommandList *pInitCommandList = nullptr);
     nvrhi::BindingSetHandle GetOccluderDepthSet(uint32_t frameIndex) const;
     nvrhi::ITexture *GetOccluderDepthTexture(uint32_t frameIndex) const;
+    nvrhi::IBuffer *GetReflRefrActiveTilesBuffer(uint32_t frameIndex) const;
     nvrhi::IBuffer *GetReflRefrIndirectArgsBuffer(uint32_t frameIndex) const;
 
     // Set 8's real content: the coordinator's render cubemap and its sampler - stream S1's

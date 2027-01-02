@@ -144,6 +144,8 @@ public:
     uint32_t GetLightCount() const;
     uint32_t GetLightCountPrev() const;
     uint32_t DoesDirectionalLightExist() const;
+    bool HasAreaLights(uint32_t frameIndex) const;
+    bool HasProjectorLights(uint32_t frameIndex) const;
 
     bool GetLastDirectionalLight(float outColor[3], float outDirection[3], float *outAngularRadius) const;
 
@@ -433,6 +435,9 @@ private:
     uint32_t regLightCount_Prev;
     uint32_t dirLightCount;
     uint32_t dirLightCount_Prev;
+
+    uint32_t frameLightTypeMask[MAX_FRAMES_IN_FLIGHT] = {};
+    bool     frameHasProjectorLight[MAX_FRAMES_IN_FLIGHT] = {};
 
     float lastDirLightColor[3];
     float lastDirLightDirection[3];

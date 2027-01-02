@@ -147,7 +147,7 @@ void storeQ2GBufferCompute(
     {
         framebufQ2FogAccum[pix] = fogAccum;
     }
-    framebufQ2Cluster[pix] = (uint4)cluster;
+    framebufQ2Cluster[pix] = (uint4)packQ2Cluster(cluster);
 }
 
 // Sky / miss write path matching storeSky() for primary rays. Does NOT overwrite g_occluderDepth
@@ -185,7 +185,6 @@ void storeSkyPrimaryCompute(
     imageStoreNormal(pix, (float3)0.0);
     imageStoreNormalGeometry(pix, (float3)0.0);
     framebufMetallicRoughness[pix] = (float4)0.0;
-    framebufDepthWorld[pix] = (float4)(globalUniform.rayLength * 2.0);
     framebufMotion[pix] = float4(m, 0.0, 0.0);
     framebufSurfacePosition[pix] = (float4)SURFACE_POSITION_INCORRECT;
     framebufVisibilityBuffer[pix] = uint4(UINT32_MAX, UINT32_MAX, 0u, 0u);
@@ -196,7 +195,7 @@ void storeSkyPrimaryCompute(
     {
         imageStoreAcidFogRT(regPix, (float3)0.0);
     }
-    framebufPrimaryToReflRefr[pix] = uint4(0, 0, PORTAL_INDEX_NONE, 0);
+    framebufPrimaryToReflRefr[pix] = uint4(0u, packPrimaryPortalAndEmis(PORTAL_INDEX_NONE, 0u), 0u, 0u);
     framebufDepthGrad[pix] = (float4)0.0;
     framebufDepthNdc[regPix] = (float4)clamp(firstHitDepthNDC, 0.0, 1.0);
     framebufMotionDlss[regPix] = float4(primaryGetMotionVectorForUpscaler(m), 0.0, 0.0);
@@ -242,7 +241,6 @@ void storeHitPrimaryCompute(
     imageStoreNormal(pix, h.normal);
     imageStoreNormalGeometry(pix, h.normalGeom);
     framebufMetallicRoughness[pix] = float4(h.metallic, h.roughness, 0.0, 0.0);
-    framebufDepthWorld[pix] = (float4)firstHitDepthLinear;
     const float depthGrad = (globalUniform.q2DepthGradMode != 0u)
         ? (1.0 / max(Q2_DEPTH_GRAD_MIN_STEP, gradDepth.z))
         : length(gradDepth.xy);
@@ -251,7 +249,7 @@ void storeHitPrimaryCompute(
     framebufSurfacePosition[pix] = float4(h.hitPosition, asfloat(h.instCustomIndex));
     framebufViewDirection[pix] = float4(cameraRayDir, 0.0);
     framebufThroughput[pix] = float4(throughput, 0.0);
-    framebufPrimaryToReflRefr[pix] = uint4(h.geometryInstanceFlags, primaryPayload.instIdAndIndex, h.portalIndex, emissionBlendCode);
+    framebufPrimaryToReflRefr[pix] = uint4(h.geometryInstanceFlags, packPrimaryPortalAndEmis(h.portalIndex, emissionBlendCode), 0u, 0u);
     framebufDepthNdc[regPix] = (float4)clamp(firstHitDepthNDC, 0.0, 1.0);
     framebufMotionDlss[regPix] = float4(primaryGetMotionVectorForUpscaler(motionCurToPrev), 0.0, 0.0);
 

@@ -160,7 +160,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     const int2 fullPos = halfRes ? min(pixelPos * 2, renderSize - 1) : pixelPos;
     const int2 cbPix = getCheckerboardPix(fullPos);
-    const float rayDistance = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).x;
+    const float rayDistance = abs(framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).x);
     const float q2ViewDepth = framebufQ2ViewDepth_Sampled.Load(int3(cbPix, 0)).x;
     bool sky = rayDistance <= 0.0 || rayDistance > globalUniform.rayLength;
     float3 uvw = float3((float2(fullPos) + 0.5) / float2(renderSize), 1.0);

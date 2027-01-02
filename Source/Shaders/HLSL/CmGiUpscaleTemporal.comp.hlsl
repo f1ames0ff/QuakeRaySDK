@@ -263,11 +263,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                 continue;
             }
 
-            const float wPlane = exp(-square(tapPlaneErr / max(planeTol * 0.5, 1e-3)));
-            const float wNorm = pow(geoDot, isDynamic ? 4.0 : 8.0);
+            const float geoDot2 = geoDot * geoDot;
+            const float geoDot4 = geoDot2 * geoDot2;
+            const float wNorm = isDynamic ? geoDot4 : (geoDot4 * geoDot4);
             const float2 deltaPx = float2(regPix - tapReg);
-            const float wSpatial = exp(-0.5 * dot(deltaPx, deltaPx) / (sigmaPx * sigmaPx));
-            const float wDiff = wPlane * wNorm * wSpatial;
+            const float wDiff = exp(
+                -square(tapPlaneErr / max(planeTol * 0.5, 1e-3)) -
+                0.5 * dot(deltaPx, deltaPx) / (sigmaPx * sigmaPx)) * wNorm;
             if (wDiff <= 1e-5)
             {
                 continue;

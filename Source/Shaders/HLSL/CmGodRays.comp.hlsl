@@ -259,7 +259,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
     else
     {
-        rayDistance = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).x;
+        rayDistance = abs(framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).x);
     }
 
     // Q2RTX marches sky pixels too, so the sun shafts are visible in the sky

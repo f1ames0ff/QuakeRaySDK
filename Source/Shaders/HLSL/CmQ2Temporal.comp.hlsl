@@ -101,6 +101,15 @@
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "Q2Asvgf.hlsli"
 
+struct TemporalPush_BT
+{
+    uint fuseAdapter;
+};
+[[vk::push_constant]] ConstantBuffer<TemporalPush_BT> push;
+
+#define Q2_TEMPORAL_FIREFLY_FACTOR 8.0
+#define Q2_TEMPORAL_FIREFLY_MIN_LUM 1.0
+
 #define GROUP_SIZE_X 24
 #define GROUP_SIZE_Y 12
 // spatially compute variance in a 3x3 (radius = 1) or a 5x5 (radius = 2) window
@@ -109,6 +118,8 @@
 // size of the shared memory copies of color, depth, and normals
 #define SHARED_SIZE_X (GROUP_SIZE_X + PRELOAD_RADIUS * 2)
 #define SHARED_SIZE_Y (GROUP_SIZE_Y + PRELOAD_RADIUS * 2)
+#define DIR_SHARED_SIZE_X (SHARED_SIZE_X + 2)
+#define DIR_SHARED_SIZE_Y (SHARED_SIZE_Y + 2)
 #define LOWRES_SIZE_X (GROUP_SIZE_X / Q2_GRAD_DWN)
 #define LOWRES_SIZE_Y (GROUP_SIZE_Y / Q2_GRAD_DWN)
 
@@ -125,6 +136,7 @@
 #define LDS_OFF_LF_COCG    (GROUP_PIXEL_COUNT * 4u)
 
 groupshared uint  s_lds_pool[LDS_POOL_UINTS];
+groupshared uint  s_unfilteredDir[DIR_SHARED_SIZE_Y][DIR_SHARED_SIZE_X];
 groupshared float s_depth[SHARED_SIZE_Y][SHARED_SIZE_X];
 groupshared float s_spec_rough[SHARED_SIZE_Y][SHARED_SIZE_X];
 groupshared float s_depth_width[LOWRES_SIZE_Y][LOWRES_SIZE_X];
@@ -238,6 +250,77 @@ bool q2IsCurrGradientSample(const int2 p, const int width, const int height)
     return all(pos_grad * Q2_GRAD_DWN + stratum == p);
 }
 
+float3 q2TemporalAntiFireflyFromLds(const int2 pix, const int2 centerLds, const int width, const int height)
+{
+    const float3 center = decodeE5B9G9R9(s_unfilteredDir[centerLds.y][centerLds.x]);
+    const float centerLum = getLuminance(center);
+    if (!isfinite(centerLum))
+    {
+        return (float3)0.0;
+    }
+    if (centerLum < Q2_TEMPORAL_FIREFLY_MIN_LUM)
+    {
+        return center;
+    }
+
+    const bool centerSplit = wasSplit(framebufThroughput_Sampled.Load(int3(pix, 0)).a);
+    const int centerParity = (pix.x + pix.y) & 1;
+
+    float max1 = 1.0f;
+    float max2 = 1.0f;
+    for (int yy = -1; yy <= 1; yy++)
+    {
+        for (int xx = -1; xx <= 1; xx++)
+        {
+            if (xx == 0 && yy == 0)
+            {
+                continue;
+            }
+
+            const int2 p = pix + int2(xx, yy);
+            if (p.x < 0 || p.x >= width || p.y < 0 || p.y >= height)
+            {
+                continue;
+            }
+            if (centerSplit && (((p.x + p.y) & 1) != centerParity))
+            {
+                continue;
+            }
+
+            const float3 c = decodeE5B9G9R9(s_unfilteredDir[centerLds.y + yy][centerLds.x + xx]);
+            const float lum = getLuminance(c);
+            if (!isfinite(lum))
+            {
+                continue;
+            }
+            if (lum > max1)
+            {
+                max2 = max1;
+                max1 = lum;
+            }
+            else if (lum > max2)
+            {
+                max2 = lum;
+            }
+        }
+    }
+
+    const float limit = max2 * Q2_TEMPORAL_FIREFLY_FACTOR;
+    if (centerLum > limit)
+    {
+        return center * (limit / centerLum);
+    }
+
+    return center;
+}
+
+float3 q2TemporalLoadFusedSpec(const int2 p)
+{
+    const float3 raw = texelFetchUnfilteredSpecular(p);
+    const float3 clean = isfinite(getLuminance(raw)) ? max(raw, (float3)0.0) : (float3)0.0;
+    return q2UnpackRGBE(q2PackRGBE(clean * Q2_STORAGE_SCALE_SPEC));
+}
+
 // Preload the color data into shared memory
 void
 preload(const uint3 groupID, const uint linearIdx)
@@ -245,6 +328,20 @@ preload(const uint3 groupID, const uint linearIdx)
     const int2 groupBase = int2(groupID.xy) * int2(GROUP_SIZE_X, GROUP_SIZE_Y) - PRELOAD_RADIUS;
     const int width = (int)globalUniform.renderWidth;
     const int height = (int)globalUniform.renderHeight;
+    const int2 maxCoord = int2(max(width - 1, 0), max(height - 1, 0));
+
+    if (push.fuseAdapter != 0u)
+    {
+        const int2 dirBase = groupBase - int2(1, 1);
+        for (uint di = linearIdx; di < DIR_SHARED_SIZE_X * DIR_SHARED_SIZE_Y; di += GROUP_SIZE_X * GROUP_SIZE_Y)
+        {
+            const int dx = (int)(di % DIR_SHARED_SIZE_X);
+            const int dy = (int)(di / DIR_SHARED_SIZE_X);
+            const int2 loadPix = clamp(dirBase + int2(dx, dy), int2(0, 0), maxCoord);
+            s_unfilteredDir[dy][dx] = framebufUnfilteredDirect_Sampled.Load(int3(loadPix, 0)).r;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
 
     // The size of these shared memory buffers is larger than the group size because we
     // use them for some spatial filtering. So a single load per thread is not enough.
@@ -253,13 +350,21 @@ preload(const uint3 groupID, const uint linearIdx)
         int xx = (int)(linear_idx % SHARED_SIZE_X);
         int yy = (int)(linear_idx / SHARED_SIZE_X);
 
-        int2 ipos = clamp(groupBase + int2(xx, yy), int2(0, 0),
-                          int2(width - 1, height - 1));
+        int2 ipos = clamp(groupBase + int2(xx, yy), int2(0, 0), maxCoord);
         float depth = framebufQ2ViewDepth_Sampled.Load(int3(ipos, 0)).r;
         float3 normal = texelFetchNormal(ipos);
-        float3 color_hf = q2UnpackRGBE(framebufQ2ColorHF_Sampled.Load(int3(ipos, 0)).r);
-        float rough = saturate(framebufMetallicRoughness_Sampled.Load(int3(ipos, 0)).y);
-        const float lumSpec = getLuminance(q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(ipos, 0)).r));
+        float3 color_hf = (push.fuseAdapter != 0u)
+            ? q2UnpackRGBE(q2PackRGBE(
+                  q2TemporalAntiFireflyFromLds(ipos, int2(xx + 1, yy + 1), width, height) * Q2_STORAGE_SCALE_HF))
+            : q2UnpackRGBE(framebufQ2ColorHF_Sampled.Load(int3(ipos, 0)).r);
+        const float2 mr = saturate(framebufMetallicRoughness_Sampled.Load(int3(ipos, 0)).xy);
+        const float rough = mr.y;
+        const bool matteZeroSpec = (globalUniform.finalGatherParams.x != 0u) && (mr.x <= 0.002 && rough >= 0.795);
+        const float lumSpec = matteZeroSpec
+            ? 0.0
+            : getLuminance((push.fuseAdapter != 0u)
+                  ? q2TemporalLoadFusedSpec(ipos)
+                  : q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(ipos, 0)).r));
         const float4 surfPosLoad = framebufSurfacePosition_Sampled.Load(int3(ipos, 0));
         const uint encGeoNorm = texelFetchEncNormalGeometry(ipos);
 
@@ -552,7 +657,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         const float grazing_factor = validPrimarySurface ? smoothstep(0.45, 0.10, ndotv_geo) : 0.0;
         // Cap grazing depth tolerance strictly below 0.50 so genuine coplanar depth discontinuities (e.g. 2.4x step) stay rejected.
         const float grazing_depth_tol = lerp(0.10, 0.35, grazing_factor);
-        const bool specDiscarded = false;
+        const bool specDiscarded = (globalUniform.finalGatherParams.x != 0u)
+            && (metal_rough.x <= 0.002 && metal_rough.y >= 0.795);
 
         if (globalUniform.restirParams.z == 0u && abs(depth_curr) <= globalUniform.rayLength)
         {
@@ -860,13 +966,26 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         {
             color_curr_lf = q2LoadSH(framebufQ2ColorLF_SH_Sampled, framebufQ2ColorLF_COCG_Sampled, ipos);
         }
-        float3 color_curr_hf = q2UnpackRGBE(framebufQ2ColorHF_Sampled.Load(int3(ipos, 0)).r);
-        float3 color_curr_spec = q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(ipos, 0)).r);
+        float3 color_curr_hf = (push.fuseAdapter != 0u)
+            ? q2UnpackRGBE(q2PackRGBE(
+                  q2TemporalAntiFireflyFromLds(
+                      ipos, int2(groupThreadID.xy) + int2(PRELOAD_RADIUS + 1, PRELOAD_RADIUS + 1), width, height) *
+                  Q2_STORAGE_SCALE_HF))
+            : q2UnpackRGBE(framebufQ2ColorHF_Sampled.Load(int3(ipos, 0)).r);
+        float3 color_curr_spec = specDiscarded
+            ? (float3)0.0
+            : ((push.fuseAdapter != 0u)
+                  ? q2TemporalLoadFusedSpec(ipos)
+                  : q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(ipos, 0)).r));
+        if (specDiscarded)
+        {
+            lum_curr_spec = 0.0;
+        }
 
         // Unified post-gradient 3x3 same-surface neighborhood pass for SPEC:
         // rank-2 neighbor ceiling, gradient infill, RCRS firefly clamp, and NRD-ReBLUR spatial pre-filter.
         float2 spatial_moments_spec = float2(lum_curr_spec, lum_curr_spec * lum_curr_spec);
-        if (is_grad_curr || !specDiscarded)
+        if (!specDiscarded)
         {
             const float spatial_depth_tol_s = lerp(2.0, 3.5, grazing_factor);
             const float roughT = smoothstep(0.04, 0.35, metal_rough.y);
@@ -986,7 +1105,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     {
                         const float kern = (xxP == 0 || yyP == 0) ? 1.0 : 0.5;
                         const float w_c = kern * w_s_mom;
-                        float3 c_n = q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(np, 0)).r);
+                        float3 c_n = (push.fuseAdapter != 0u)
+                            ? q2TemporalLoadFusedSpec(np)
+                            : q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(np, 0)).r);
                         if (lum_spec_n > lumUse && lum_spec_n > 1e-6)
                         {
                             c_n *= (lumUse / lum_spec_n);

@@ -40,7 +40,8 @@ namespace
     bool IsDeadFramebufferIndex(uint32_t i)
     {
         return (i >= 32u && i <= 36u) || (i >= 42u && i <= 58u) || (i >= 66u && i <= 71u) ||
-               i == 118u || i == FB_IMAGE_INDEX_VISIBILITY_BUFFER_PREV;
+               i == 118u || i == FB_IMAGE_INDEX_VISIBILITY_BUFFER_PREV ||
+               i == FB_IMAGE_INDEX_DEPTH_WORLD || i == FB_IMAGE_INDEX_DEPTH_WORLD_PREV;
     }
 
     bool IsLegacyGiFramebufferIndex(uint32_t i)
@@ -122,8 +123,7 @@ namespace
     {
         return i == FB_IMAGE_INDEX_GOD_RAYS ||
                i == FB_IMAGE_INDEX_GOD_RAYS_FILTERED ||
-               i == FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST ||
-               i == FB_IMAGE_INDEX_DEPTH_WORLD_PREV;
+               i == FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST;
     }
 
     bool IsAnyLazyOrHistoryFramebufferIndex(uint32_t i)
@@ -219,12 +219,6 @@ namespace
                idx == FB_IMAGE_INDEX_Q2_GLASS_HISTORY_PREV;
     }
 
-    bool IsUnswappedGodRaysPair(FramebufferImageIndex idx)
-    {
-        return idx == FB_IMAGE_INDEX_DEPTH_WORLD ||
-               idx == FB_IMAGE_INDEX_DEPTH_WORLD_PREV;
-    }
-
     bool IsUnswappedTaauPair(FramebufferImageIndex idx)
     {
         return idx == FB_IMAGE_INDEX_Q2_TAA_HISTORY ||
@@ -237,7 +231,6 @@ namespace
         if (IsUnswappedGradientPair(idx))  { groupMask |= LAZY_GROUP_GRADIENT; }
         if (IsUnswappedReflRefrPair(idx))  { groupMask |= LAZY_GROUP_REFL_REFR; }
         if (IsUnswappedGlassBlurPair(idx)) { groupMask |= LAZY_GROUP_GLASS_BLUR; }
-        if (IsUnswappedGodRaysPair(idx))   { groupMask |= LAZY_GROUP_GOD_RAYS; }
         if (IsUnswappedTaauPair(idx))      { groupMask |= LAZY_GROUP_TAAU; }
         return (groupMask & ~allocatedMask) != 0u;
     }
@@ -327,6 +320,15 @@ FramebufferImageIndex Framebuffers::FrameIndexToFBIndex(FramebufferImageIndex fr
 {
     assert(frameIndex < FRAMEBUFFERS_HISTORY_LENGTH);
     assert(framebufferImageIndex >= 0 && framebufferImageIndex < ShFramebuffers_Count);
+
+    if (framebufferImageIndex == FB_IMAGE_INDEX_DEPTH_WORLD)
+    {
+        framebufferImageIndex = FB_IMAGE_INDEX_Q2_VIEW_DEPTH;
+    }
+    else if (framebufferImageIndex == FB_IMAGE_INDEX_DEPTH_WORLD_PREV)
+    {
+        framebufferImageIndex = FB_IMAGE_INDEX_Q2_VIEW_DEPTH_PREV;
+    }
 
     if (framebufferImageIndex == FB_IMAGE_INDEX_VISIBILITY_BUFFER ||
         framebufferImageIndex == FB_IMAGE_INDEX_VISIBILITY_BUFFER_PREV)

@@ -33,14 +33,16 @@ struct HiZPush
 [[vk::binding(1, DESC_SET_HIZ_BUILD)]] Texture2D<uint4>  g_inIsSky;
 [[vk::binding(2, DESC_SET_HIZ_BUILD)]] Texture2D<float2> g_inPrevHiZMip;
 
-[[vk::binding(16, DESC_SET_HIZ_BUILD), vk::image_format("rg32f")]] RWTexture2D<float2> g_outHiZMip0;
-[[vk::binding(17, DESC_SET_HIZ_BUILD), vk::image_format("rg32f")]] RWTexture2D<float2> g_outHiZMip1;
-[[vk::binding(18, DESC_SET_HIZ_BUILD), vk::image_format("rg32f")]] RWTexture2D<float2> g_outHiZMip2;
-[[vk::binding(19, DESC_SET_HIZ_BUILD), vk::image_format("rg32f")]] RWTexture2D<float2> g_outHiZMip3;
+[[vk::binding(16, DESC_SET_HIZ_BUILD), vk::image_format("rg16f")]] RWTexture2D<float2> g_outHiZMip0;
+[[vk::binding(17, DESC_SET_HIZ_BUILD), vk::image_format("rg16f")]] RWTexture2D<float2> g_outHiZMip1;
+[[vk::binding(18, DESC_SET_HIZ_BUILD), vk::image_format("rg16f")]] RWTexture2D<float2> g_outHiZMip2;
+[[vk::binding(19, DESC_SET_HIZ_BUILD), vk::image_format("rg16f")]] RWTexture2D<float2> g_outHiZMip3;
 
 groupshared float2 s_mm0[8][8];
 groupshared float2 s_mm1[4][4];
 groupshared float2 s_mm2[2][2];
+
+static const float kHiZFarSentinel = 65000.0;
 
 float2 ReduceMinMax(const float2 a, const float2 b, const float2 c, const float2 d)
 {
@@ -49,12 +51,45 @@ float2 ReduceMinMax(const float2 a, const float2 b, const float2 c, const float2
     return float2(minD, maxD);
 }
 
+float2 LoadFullResMinMax(const int2 srcPix)
+{
+    const float d = g_inViewDepth.Load(int3(srcPix, 0)).r;
+    const bool isSky = g_inIsSky.Load(int3(srcPix, 0)).r != 0u;
+    const bool validOpaque = !isSky && (d > 0.0) && (d <= globalUniform.rayLength);
+    const float clampedD = min(d, 64000.0);
+    return validOpaque ? float2(clampedD, clampedD) : float2(kHiZFarSentinel, 0.0);
+}
+
+// Half-resolution mip 0 reduces each 2x2 block of full-res ViewDepth/IsSky directly (odd-edge safe).
 float2 LoadMip0MinMax(const int2 dstPix)
 {
-    const float d = g_inViewDepth.Load(int3(dstPix, 0)).r;
-    const bool isSky = g_inIsSky.Load(int3(dstPix, 0)).r != 0u;
-    const bool validOpaque = !isSky && (d > 0.0) && (d <= globalUniform.rayLength);
-    return validOpaque ? float2(d, d) : float2(1e30, 0.0);
+    uint srcW = 0u;
+    uint srcH = 0u;
+    g_inViewDepth.GetDimensions(srcW, srcH);
+    const int2 maxSrc = int2(max(int(srcW) - 1, 0), max(int(srcH) - 1, 0));
+    const int2 base = dstPix * 2;
+    const float2 m00 = LoadFullResMinMax(min(base + int2(0, 0), maxSrc));
+    const float2 m10 = LoadFullResMinMax(min(base + int2(1, 0), maxSrc));
+    const float2 m01 = LoadFullResMinMax(min(base + int2(0, 1), maxSrc));
+    const float2 m11 = LoadFullResMinMax(min(base + int2(1, 1), maxSrc));
+    float2 mm = ReduceMinMax(m00, m10, m01, m11);
+    const bool oddX = (srcW & 1u) != 0u && base.x + 2 == int(srcW) - 1;
+    const bool oddY = (srcH & 1u) != 0u && base.y + 2 == int(srcH) - 1;
+    if (oddX)
+    {
+        mm = ReduceMinMax(mm, LoadFullResMinMax(min(base + int2(2, 0), maxSrc)),
+                          LoadFullResMinMax(min(base + int2(2, 1), maxSrc)), mm);
+    }
+    if (oddY)
+    {
+        mm = ReduceMinMax(mm, LoadFullResMinMax(min(base + int2(0, 2), maxSrc)),
+                          LoadFullResMinMax(min(base + int2(1, 2), maxSrc)), mm);
+    }
+    if (oddX && oddY)
+    {
+        mm = ReduceMinMax(mm, LoadFullResMinMax(min(base + int2(2, 2), maxSrc)), mm, mm);
+    }
+    return mm;
 }
 
 float2 ReducePrevMipSingle(const int2 dstPix, const uint dstW, const uint dstH)
@@ -67,7 +102,7 @@ float2 ReducePrevMipSingle(const int2 dstPix, const uint dstW, const uint dstH)
     const int maxX = ((srcW & 1u) != 0u && dstPix.x == int(dstW) - 1) ? 2 : 1;
     const int maxY = ((srcH & 1u) != 0u && dstPix.y == int(dstH) - 1) ? 2 : 1;
 
-    float minD = 1e30;
+    float minD = kHiZFarSentinel;
     float maxD = 0.0;
     for (int dy = 0; dy <= maxY; dy++)
     {
@@ -117,7 +152,7 @@ void main(uint3 groupID : SV_GroupID,
     const uint lx = groupThreadID.x;
     const uint ly = groupThreadID.y;
     const int2 dst0 = int2(groupID.xy * 8u + groupThreadID.xy);
-    float2 mm0 = float2(1e30, 0.0);
+    float2 mm0 = float2(kHiZFarSentinel, 0.0);
     if (dst0.x < int(dst0W) && dst0.y < int(dst0H))
     {
         mm0 = (g_hiZPush.baseMip == 0u) ? LoadMip0MinMax(dst0) : ReducePrevMipEven(dst0);
