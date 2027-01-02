@@ -1577,6 +1577,86 @@ bool RhiRtGodRaysPass::PrepareFrameBindings(Target &target,
            EnsureLightShaftPlaceholderBindings(width, height);
 }
 
+namespace
+{
+struct GodRaysImageBundle
+{
+    uint64_t handles[GOD_RAYS_IMAGE_COUNT] = {};
+    uint64_t views[GOD_RAYS_IMAGE_COUNT] = {};
+    VkFormat formats[GOD_RAYS_IMAGE_COUNT] = {};
+    VkExtent2D extents[GOD_RAYS_IMAGE_COUNT] = {};
+};
+
+struct GodRaysImageQuery
+{
+    uint32_t frameIndex = 0u;
+    const Framebuffers *pFramebuffers = nullptr;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+};
+
+struct GodRaysWarnState
+{
+    bool &missingFramebuffers;
+    bool &unexpectedSize;
+    const PrintFunction &print;
+};
+
+bool FetchAndValidateGodRaysImages(const GodRaysImageQuery &query,
+                                  GodRaysImageBundle &outImages,
+                                  GodRaysWarnState warn)
+{
+    const ResolutionState resolutionState = { query.width, query.height, 0, 0 };
+    for (uint32_t i = 0; i < GOD_RAYS_IMAGE_COUNT; i++)
+    {
+        const auto [image, view, format, extent] =
+            query.pFramebuffers->GetImageHandles(GOD_RAYS_IMAGES[i], query.frameIndex, resolutionState);
+        outImages.handles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+        outImages.views[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
+        outImages.formats[i] = format;
+        outImages.extents[i] = extent;
+
+        if (outImages.handles[i] == 0)
+        {
+            if (!warn.missingFramebuffers)
+            {
+                warn.missingFramebuffers = true;
+                LogMessage(warn.print, "Warning: RHI: the god-rays pass got no framebuffer image, the pass is skipped");
+            }
+            return false;
+        }
+
+        const VkExtent2D expectedExtent =
+            GetGodRaysImageExtent(query.pFramebuffers, i, query.width, query.height);
+        if (outImages.extents[i].width != expectedExtent.width ||
+            outImages.extents[i].height != expectedExtent.height)
+        {
+            if (!warn.unexpectedSize)
+            {
+                warn.unexpectedSize = true;
+                LogMessage(warn.print, std::string("Warning: RHI: the god-rays pass got \"") +
+                                           ShFramebuffers_DebugNames[GOD_RAYS_IMAGES[i]] +
+                                           "\", which is not sized as the god-rays table expects; the pass is skipped");
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+uint32_t FindDuplicateGodRaysImage(const GodRaysImageBundle &images, uint32_t index)
+{
+    for (uint32_t j = 0; j < index; j++)
+    {
+        if (images.handles[j] == images.handles[index] && images.views[j] == images.views[index])
+        {
+            return j;
+        }
+    }
+    return GOD_RAYS_IMAGE_COUNT;
+}
+} // namespace
+
 RhiRtGodRaysPass::Target *RhiRtGodRaysPass::PrepareFrame(uint32_t frameIndex,
                                                          const Framebuffers *pFramebuffers,
                                                          uint32_t width,
@@ -1609,53 +1689,19 @@ RhiRtGodRaysPass::Target *RhiRtGodRaysPass::PrepareFrame(uint32_t frameIndex,
     // 4-tuple overload supplies each image's extent, which has to match the module's expectation
     // (63 half-res, everything else render-sized) - a different extent is a wrongly sized wrap and
     // the frame is skipped instead of reading outside the image.
-    const ResolutionState resolutionState = { width, height, 0, 0 };
-
-    uint64_t imageHandles[GOD_RAYS_IMAGE_COUNT] = {};
-    uint64_t imageViews[GOD_RAYS_IMAGE_COUNT] = {};
-    VkFormat imageFormats[GOD_RAYS_IMAGE_COUNT] = {};
-    VkExtent2D imageExtents[GOD_RAYS_IMAGE_COUNT] = {};
-
-    for (uint32_t i = 0; i < GOD_RAYS_IMAGE_COUNT; i++)
+    GodRaysImageBundle images;
+    const GodRaysImageQuery query = { frameIndex, pFramebuffers, width, height };
+    const GodRaysWarnState warn = { warnedMissingFramebuffers, warnedUnexpectedSize, print };
+    if (!FetchAndValidateGodRaysImages(query, images, warn))
     {
-        const auto [image, view, format, extent] =
-            pFramebuffers->GetImageHandles(GOD_RAYS_IMAGES[i], frameIndex, resolutionState);
-
-        imageHandles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
-        imageViews[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
-        imageFormats[i] = format;
-        imageExtents[i] = extent;
-
-        if (imageHandles[i] == 0)
-        {
-            if (!warnedMissingFramebuffers)
-            {
-                warnedMissingFramebuffers = true;
-                LogMessage(print, "Warning: RHI: the god-rays pass got no framebuffer image, the pass is skipped");
-            }
-            return nullptr;
-        }
-
-        const VkExtent2D expectedExtent = GetGodRaysImageExtent(pFramebuffers, i, width, height);
-
-        if (imageExtents[i].width != expectedExtent.width || imageExtents[i].height != expectedExtent.height)
-        {
-            if (!warnedUnexpectedSize)
-            {
-                warnedUnexpectedSize = true;
-                LogMessage(print, std::string("Warning: RHI: the god-rays pass got \"") +
-                                      ShFramebuffers_DebugNames[GOD_RAYS_IMAGES[i]] +
-                                      "\", which is not sized as the god-rays table expects; the pass is skipped");
-            }
-            return nullptr;
-        }
+        return nullptr;
     }
 
     bool framebuffersChanged = target.width != width || target.height != height;
 
     for (uint32_t i = 0; i < GOD_RAYS_IMAGE_COUNT; i++)
     {
-        framebuffersChanged = framebuffersChanged || target.imageHandles[i] != imageHandles[i];
+        framebuffersChanged = framebuffersChanged || target.imageHandles[i] != images.handles[i];
     }
 
     if (framebuffersChanged)
@@ -1668,15 +1714,7 @@ RhiRtGodRaysPass::Target *RhiRtGodRaysPass::PrepareFrame(uint32_t frameIndex,
 
         for (uint32_t i = 0; i < GOD_RAYS_IMAGE_COUNT; i++)
         {
-            uint32_t duplicateOf = GOD_RAYS_IMAGE_COUNT;
-            for (uint32_t j = 0; j < i; j++)
-            {
-                if (imageHandles[j] == imageHandles[i] && imageViews[j] == imageViews[i])
-                {
-                    duplicateOf = j;
-                    break;
-                }
-            }
+            const uint32_t duplicateOf = FindDuplicateGodRaysImage(images, i);
             if (duplicateOf < GOD_RAYS_IMAGE_COUNT)
             {
                 target.engineTextures[i] = target.engineTextures[duplicateOf];
@@ -1688,8 +1726,8 @@ RhiRtGodRaysPass::Target *RhiRtGodRaysPass::PrepareFrame(uint32_t frameIndex,
                                           " frame " + std::to_string(frameIndex);
 
             target.engineTextures[i] = rhi::wrapEngineStorageImage(
-                device, imageHandles[i], imageViews[i], imageFormats[i],
-                imageExtents[i].width, imageExtents[i].height, debugName);
+                device, images.handles[i], images.views[i], images.formats[i],
+                images.extents[i].width, images.extents[i].height, debugName);
 
             if (target.engineTextures[i] == nullptr)
             {
@@ -1699,7 +1737,7 @@ RhiRtGodRaysPass::Target *RhiRtGodRaysPass::PrepareFrame(uint32_t frameIndex,
             }
         }
 
-        std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
+        std::memcpy(target.imageHandles, images.handles, sizeof(target.imageHandles));
         target.width = width;
         target.height = height;
     }

@@ -1120,6 +1120,46 @@ private:
                          "dry 1080p framebufferAllocatedBytes exceeded 640 MiB");
     }
 
+    bool CheckDryBalancedFsr3(const FrameConfig &baseCfg,
+                              const FrameMetrics &dryBaseMetrics,
+                              double &simTime)
+    {
+        FrameConfig balCfg = baseCfg;
+        balCfg.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3;
+        balCfg.resolutionMode = QR_RENDER_RESOLUTION_MODE_BALANCED;
+        PassTimingsAvg balAvg;
+        for (int i = 0; i < 16; ++i)
+        {
+            simTime += 1.0 / 60.0;
+            if (!StepFrame(balCfg, simTime, false))
+            {
+                return false;
+            }
+            if (i >= 6)
+            {
+                RecordGpuPassTimings(balAvg);
+            }
+        }
+        const double invBal = balAvg.samples > 0u ? (1.0 / double(balAvg.samples)) : 0.0;
+        std::fprintf(stderr,
+                     "Stage32 Dry 1080p Balanced: samples=%u primary=%.3f ms direct=%.3f ms "
+                     "indirect=%.3f ms compose=%.3f ms total=%.3f ms\n",
+                     balAvg.samples, balAvg.primaryMs * invBal, balAvg.directMs * invBal,
+                     balAvg.indirectMs * invBal, balAvg.composeMs * invBal, balAvg.totalMs * invBal);
+        FrameMetrics balMetrics;
+        if (!CaptureFrame(balCfg, simTime, false, balMetrics))
+        {
+            return false;
+        }
+        const double relDiff =
+            std::abs(balMetrics.meanLuma - dryBaseMetrics.meanLuma) / std::max(dryBaseMetrics.meanLuma, 1e-4);
+        std::fprintf(stderr, "  [dry-balanced-fsr3-sdr] mean=%.3f center=%.3f relDiff=%.4f\n",
+                     balMetrics.meanLuma, balMetrics.centerLuma, relDiff);
+        return CheckCond(balMetrics.nonFiniteCount == 0u, "balanced non-finite pixel detected") &&
+               CheckCond(balMetrics.meanLuma > 0.03 && relDiff < 0.10,
+                         "balanced output unexpectedly dark or diverged from native");
+    }
+
     bool RunDryOpaqueSuite(uint64_t &outDryVram)
     {
         if (!UploadDryOpaqueScene())
@@ -1144,44 +1184,9 @@ private:
         {
             return false;
         }
+        if (!CheckDryBalancedFsr3(cfg, dryBaseMetrics, simTime))
         {
-            FrameConfig balCfg = cfg;
-            balCfg.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3;
-            balCfg.resolutionMode = QR_RENDER_RESOLUTION_MODE_BALANCED;
-            PassTimingsAvg balAvg;
-            for (int i = 0; i < 16; ++i)
-            {
-                simTime += 1.0 / 60.0;
-                if (!StepFrame(balCfg, simTime, false))
-                {
-                    return false;
-                }
-                if (i >= 6)
-                {
-                    RecordGpuPassTimings(balAvg);
-                }
-            }
-            const double invBal = balAvg.samples > 0u ? (1.0 / double(balAvg.samples)) : 0.0;
-            std::fprintf(stderr,
-                         "Stage32 Dry 1080p Balanced: samples=%u primary=%.3f ms direct=%.3f ms "
-                         "indirect=%.3f ms compose=%.3f ms total=%.3f ms\n",
-                         balAvg.samples, balAvg.primaryMs * invBal, balAvg.directMs * invBal,
-                         balAvg.indirectMs * invBal, balAvg.composeMs * invBal, balAvg.totalMs * invBal);
-            FrameMetrics balMetrics;
-            if (!CaptureFrame(balCfg, simTime, false, balMetrics))
-            {
-                return false;
-            }
-            const double relDiff =
-                std::abs(balMetrics.meanLuma - dryBaseMetrics.meanLuma) / std::max(dryBaseMetrics.meanLuma, 1e-4);
-            std::fprintf(stderr, "  [dry-balanced-fsr3-sdr] mean=%.3f center=%.3f relDiff=%.4f\n",
-                         balMetrics.meanLuma, balMetrics.centerLuma, relDiff);
-            if (!CheckCond(balMetrics.nonFiniteCount == 0u, "balanced non-finite pixel detected") ||
-                !CheckCond(balMetrics.meanLuma > 0.03 && relDiff < 0.10,
-                           "balanced output unexpectedly dark or diverged from native"))
-            {
-                return false;
-            }
+            return false;
         }
         cfg.textured = false;
         if (!CheckVariant("dry-restir-on-grey-sdr", cfg, simTime, false)) { return false; }

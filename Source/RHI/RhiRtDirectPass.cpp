@@ -647,47 +647,38 @@ void RestoreDirectFramebufferStates(nvrhi::ICommandList *pCommandList,
 }
 } // namespace
 
-void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
-                             uint32_t frameIndex,
-                             uint32_t frameId,
-                             nvrhi::rt::IAccelStruct *pTopLevel,
-                             nvrhi::IBuffer *pUniformBuffer,
-                             const RhiRtPrimaryPass::VertexData &vertexData,
-                             const Framebuffers *pFramebuffers,
-                             uint32_t width,
-                             uint32_t height,
-                             uint32_t restirMode,
-                             uint32_t sceneFeatureFlags)
+void RhiRtDirectPass::Render(const RenderInputs &inputs)
 {
-    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    if (!created || inputs.pCommandList == nullptr || inputs.frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
         return;
     }
 
-    if (width == 0 || height == 0)
+    if (inputs.width == 0 || inputs.height == 0 || inputs.pVertexData == nullptr)
     {
         return;
     }
 
-    if (!ValidateRenderInputs(pTopLevel, pFramebuffers, pUniformBuffer, vertexData))
+    const RhiRtPrimaryPass::VertexData &vertexData = *inputs.pVertexData;
+    if (!ValidateRenderInputs(inputs.pTopLevel, inputs.pFramebuffers, inputs.pUniformBuffer, vertexData))
     {
         return;
     }
 
-    Target &target = targets[frameIndex];
-    if (!EnsureFramebufferTarget(target, frameIndex, pFramebuffers, width, height))
+    Target &target = targets[inputs.frameIndex];
+    if (!EnsureFramebufferTarget(target, inputs.frameIndex, inputs.pFramebuffers, inputs.width, inputs.height))
     {
         return;
     }
 
-    if (!PrepareTlasSet(target, pTopLevel) ||
-        !PrepareUniformSet(target, pUniformBuffer) ||
+    if (!PrepareTlasSet(target, inputs.pTopLevel) ||
+        !PrepareUniformSet(target, inputs.pUniformBuffer) ||
         !PrepareVertexDataSet(target, vertexData))
     {
         return;
     }
 
-    if (!EnsureLightSet(pCommandList, frameIndex, frameId, pUniformBuffer))
+    if (!EnsureLightSet(inputs.pCommandList, inputs.frameIndex, inputs.frameId, inputs.pUniformBuffer))
     {
         return;
     }
@@ -697,28 +688,29 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    BeginDirectFramebufferTracking(pCommandList, target.framebufferTextures, gbuffersPreTransitioned);
+    BeginDirectFramebufferTracking(inputs.pCommandList, target.framebufferTextures, gbuffersPreTransitioned);
 
-    textureTable->TrackPendingTextures(pCommandList);
+    textureTable->TrackPendingTextures(inputs.pCommandList);
 
     nvrhi::ComputeState state;
-    state.addBindingSet(target.tlasSet);                                              // 0
-    state.addBindingSet(target.framebufferSet);                                       // 1
-    state.addBindingSet(target.uniformSet);                                           // 2
-    state.addBindingSet(target.vertexDataSet);                                        // 3
-    state.addBindingSet(textureTable->GetTable());                                    // 4
-    state.addBindingSet(primaryPass->GetHoleSet());                                   // 5
-    state.addBindingSet(GetLightSet(frameIndex, rhi::LightSetConsumer::DirectTrace)); // 6
-    state.addBindingSet(primaryPass->GetHoleSet());                                   // 7
-    state.addBindingSet(primaryPass->GetHoleSet());                                   // 8
-    state.addBindingSet(primaryPass->GetHoleSet());                                   // 9
-    state.addBindingSet(primaryPass->GetHoleSet());                                   // 10
-    state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex));                     // 11
-    state.addBindingSet(cloudShadowBinding.GetSet());                                 // 12
+    state.addBindingSet(target.tlasSet);                                                    // 0
+    state.addBindingSet(target.framebufferSet);                                             // 1
+    state.addBindingSet(target.uniformSet);                                                 // 2
+    state.addBindingSet(target.vertexDataSet);                                              // 3
+    state.addBindingSet(textureTable->GetTable());                                          // 4
+    state.addBindingSet(primaryPass->GetHoleSet());                                         // 5
+    state.addBindingSet(GetLightSet(inputs.frameIndex, rhi::LightSetConsumer::DirectTrace));// 6
+    state.addBindingSet(primaryPass->GetHoleSet());                                         // 7
+    state.addBindingSet(primaryPass->GetHoleSet());                                         // 8
+    state.addBindingSet(primaryPass->GetHoleSet());                                         // 9
+    state.addBindingSet(primaryPass->GetHoleSet());                                         // 10
+    state.addBindingSet(primaryPass->GetRayStatsSet(inputs.frameIndex));                    // 11
+    state.addBindingSet(cloudShadowBinding.GetSet());                                       // 12
 
-    DispatchDirectCompute(pCommandList, state, frameIndex, width, height, restirMode, sceneFeatureFlags);
+    DispatchDirectCompute(inputs.pCommandList, state, inputs.frameIndex,
+                          inputs.width, inputs.height, inputs.restirMode, inputs.sceneFeatureFlags);
 
-    RestoreDirectFramebufferStates(pCommandList, target.framebufferTextures, gbuffersPreTransitioned);
+    RestoreDirectFramebufferStates(inputs.pCommandList, target.framebufferTextures, gbuffersPreTransitioned);
 }
 
 nvrhi::IComputePipeline *RhiRtDirectPass::GetOrCreateDirectPipeline(uint32_t mode,

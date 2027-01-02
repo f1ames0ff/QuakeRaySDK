@@ -665,6 +665,27 @@ private:
                               uint32_t groupsX,
                               uint32_t groupsY,
                               bool fuseInterleave);
+    struct ComposeDispatchPlan
+    {
+        bool fuseInterleave = false;
+        bool dryDirectFinal = false;
+        bool canTileCheckerboard = false;
+        bool writeDirectFinal = false;
+        bool fusePrepareHdr = false;
+        bool fuseAdapterIntoTemporal = false;
+        bool hasReflRefr = false;
+        bool runGlassBlur = false;
+        bool distortionWillRun = false;
+    };
+    void ResetTargetHandles(Target &target);
+    bool AllComposeLayoutsCreated() const;
+    bool CanFusePrepareHdrFinal(const RenderInputs &inputs,
+                                bool runGlassBlur,
+                                bool distortionWillRun,
+                                float opticalCaStrength);
+    ComposeDispatchPlan BuildComposeDispatchPlan(const RenderInputs &inputs,
+                                                 bool distortionWillRun,
+                                                 float opticalCaStrength);
     struct ComposeResolveMode
     {
         bool fuseInterleave = false;

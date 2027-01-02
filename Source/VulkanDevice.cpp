@@ -2240,6 +2240,100 @@ void VulkanDevice::FillUniformSceneFeatureFlags(ShGlobalUniform *gu,
     gu->sceneFeatureParams[3] = 0u;
 }
 
+static void FillUniformReflectRefract(ShGlobalUniform *gu,
+                                      const QrDrawFrameReflectRefractParams *pParams,
+                                      const SpatialFrame &spatialFrame)
+{
+    if (pParams != nullptr)
+    {
+        const auto &rr = *pParams;
+        gu->cameraMediaType =
+            (rr.typeOfMediaAroundCamera >= 0 && rr.typeOfMediaAroundCamera < MEDIA_TYPE_COUNT)
+                ? rr.typeOfMediaAroundCamera
+                : MEDIA_TYPE_VACUUM;
+        gu->reflectRefractMaxDepth = std::min(8u, rr.maxReflectRefractDepth);
+        gu->indexOfRefractionGlass = std::max(0.0f, rr.indexOfRefractionGlass);
+        gu->indexOfRefractionWater = std::max(0.0f, rr.indexOfRefractionWater);
+
+        memcpy(gu->waterColorAndDensity, rr.waterColor.data, 3 * sizeof(float));
+        gu->waterColorAndDensity[3] = 1.0f;
+        memcpy(gu->acidColorAndDensity, rr.acidColor.data, 3 * sizeof(float));
+        gu->acidColorAndDensity[3] = rr.acidDensity;
+
+        gu->forceNoWaterRefraction = !!rr.forceNoWaterRefraction;
+        gu->waterWaveSpeed = rr.waterWaveSpeed;
+        gu->waterWaveStrength = rr.waterWaveNormalStrength;
+        gu->turbWarpStrength = std::max(0.0f, rr.turbWarpStrength);
+        gu->waterTextureDerivativesMultiplier = std::max(0.0f, rr.waterWaveTextureDerivativesMultiplier);
+        gu->waterTextureAreaScale = (rr.waterTextureAreaScale < 0.0001f) ? 1.0f : rr.waterTextureAreaScale;
+
+        gu->noBackfaceReflForNoMediaChange = !!rr.disableBackfaceReflectionsForNoMediaChange;
+        // The shader glass-blur mode was removed from the interface: the raygen always runs the
+        // normal-map path, and the CmGlassBlur pass only serves the optional denoiser.
+        gu->glassBlur = false;
+        gu->glassDenoise = !!rr.glassDenoise;
+
+        // The master switch is the cvar alone. Every per-draw decision is the draw's own proxy
+        // flag: a draw whose sprites or triangles were captured discards its raster copy behind a
+        // pane (and has a traced stand-in), one that was not - an unsupported blend mode, a
+        // per-frame cap, any other effect - keeps its raster copy. A frame that trips a cap must
+        // not switch the whole feature off, or every effect flickers between the traced and the
+        // raster look as the list crosses the bound.
+        gu->glassParticles = !!rr.glassParticles;
+        gu->twirlPortalNormal = !!rr.portalNormalTwirl;
+        return;
+    }
+
+    gu->cameraMediaType = MEDIA_TYPE_VACUUM;
+    gu->reflectRefractMaxDepth = 2;
+    gu->indexOfRefractionGlass = 1.52f;
+    gu->indexOfRefractionWater = 1.33f;
+
+    QR_SET_VEC3(gu->waterColorAndDensity, 0.3f, 0.73f, 0.63f);
+    gu->waterColorAndDensity[3] = 1.0f;
+    QR_SET_VEC3(gu->acidColorAndDensity, 0.0f, 0.66f, 0.55f);
+    gu->acidColorAndDensity[3] = 10.0f;
+
+    gu->forceNoWaterRefraction = false;
+    gu->waterWaveSpeed = 1.0f;
+    gu->waterWaveStrength = 1.0f;
+    gu->turbWarpStrength = 1.0f;
+    gu->waterTextureDerivativesMultiplier = 1.0f;
+    gu->waterTextureAreaScale = 1.0f;
+
+    // The fallbacks stand for the defaults a host would otherwise send, so
+    // they are expressed in meters and converted through the frame the
+    // same way SpatialFrame::ConvertDrawFrame does for a real draw.
+    if (!spatialFrame.IsIdentity())
+    {
+        for (int channel = 0; channel < 3; channel++)
+        {
+            gu->waterColorAndDensity[channel] = spatialFrame.Transmittance(gu->waterColorAndDensity[channel]);
+            gu->acidColorAndDensity[channel] = spatialFrame.Transmittance(gu->acidColorAndDensity[channel]);
+        }
+        gu->waterWaveSpeed *= spatialFrame.Scale();
+        gu->waterTextureAreaScale *= spatialFrame.Scale();
+    }
+
+    gu->noBackfaceReflForNoMediaChange = false;
+    gu->glassBlur = false;
+    gu->glassDenoise = false;
+    gu->glassParticles = false;
+    gu->twirlPortalNormal = false;
+}
+
+static void ApplyRestirPerfTierCap(ShGlobalUniform *gu, uint32_t perfTier)
+{
+    if (perfTier == 1u)
+    {
+        gu->restirParams[1] = std::min<uint32_t>(gu->restirParams[1], 6u);
+    }
+    else if (perfTier >= 2u)
+    {
+        gu->restirParams[1] = std::min<uint32_t>(gu->restirParams[1], 4u);
+    }
+}
+
 void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const
 {
     const float IdentityMat4x4[16] =
@@ -2324,15 +2418,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
               drawInfo.pIlluminationParams->lightUniqueIdIgnoreFirstPersonViewerShadows)
         : LIGHT_INDEX_NONE;
     FillUniformBaseIllumination(gu, drawInfo.pIlluminationParams, lightIndexIgnoreFpv, externalUpscaler);
-    const uint32_t perfTier = renderResolution.GetPerformanceTier();
-    if (perfTier == 1u)
-    {
-        gu->restirParams[1] = std::min<uint32_t>(gu->restirParams[1], 6u);
-    }
-    else if (perfTier >= 2u)
-    {
-        gu->restirParams[1] = std::min<uint32_t>(gu->restirParams[1], 4u);
-    }
+    ApplyRestirPerfTierCap(gu, renderResolution.GetPerformanceTier());
 
     FillIdTech8Uniforms(gu, drawInfo.pIlluminationParams, rhiRtDirectPass.get());
     FillSunBounceCeilingAndGiGuiding(gu, scene->GetLightManager().get());
@@ -2347,103 +2433,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         QR_MEDIA_TYPE_ACID == MEDIA_TYPE_ACID,
         "Interface and GLSL constants must be identical" );
 
-    if( drawInfo.pReflectRefractParams != nullptr )
-    {
-        const auto& rr = *drawInfo.pReflectRefractParams;
-
-        if( rr.typeOfMediaAroundCamera >= 0 && rr.typeOfMediaAroundCamera < MEDIA_TYPE_COUNT )
-        {
-            gu->cameraMediaType = rr.typeOfMediaAroundCamera;
-        }
-        else
-        {
-            gu->cameraMediaType = MEDIA_TYPE_VACUUM;
-        }
-
-        gu->reflectRefractMaxDepth     = std::min( 8u, rr.maxReflectRefractDepth );
-
-        gu->indexOfRefractionGlass = std::max( 0.0f, rr.indexOfRefractionGlass );
-        gu->indexOfRefractionWater = std::max( 0.0f, rr.indexOfRefractionWater );
-
-        memcpy( gu->waterColorAndDensity, rr.waterColor.data, 3 * sizeof( float ) );
-        gu->waterColorAndDensity[ 3 ] = 1.0f;
-
-        memcpy( gu->acidColorAndDensity, rr.acidColor.data, 3 * sizeof( float ) );
-        gu->acidColorAndDensity[ 3 ] = rr.acidDensity;
-
-        gu->forceNoWaterRefraction            = !!rr.forceNoWaterRefraction;
-        gu->waterWaveSpeed                    = rr.waterWaveSpeed;
-        gu->waterWaveStrength                 = rr.waterWaveNormalStrength;
-        gu->turbWarpStrength                  = std::max( 0.0f, rr.turbWarpStrength );
-        gu->waterTextureDerivativesMultiplier = std::max( 0.0f, rr.waterWaveTextureDerivativesMultiplier );
-        if( rr.waterTextureAreaScale < 0.0001f )
-        {
-            gu->waterTextureAreaScale = 1.0f;
-        }
-        else
-        {
-            gu->waterTextureAreaScale = rr.waterTextureAreaScale;
-        }
-
-        gu->noBackfaceReflForNoMediaChange = !!rr.disableBackfaceReflectionsForNoMediaChange;
-        // The shader glass-blur mode was removed from the interface: the raygen always runs the
-        // normal-map path, and the CmGlassBlur pass only serves the optional denoiser.
-        gu->glassBlur                      = false;
-        gu->glassDenoise                   = !!rr.glassDenoise;
-
-        // The master switch is the cvar alone. Every per-draw decision is the draw's own proxy
-        // flag: a draw whose sprites or triangles were captured discards its raster copy behind a
-        // pane (and has a traced stand-in), one that was not - an unsupported blend mode, a
-        // per-frame cap, any other effect - keeps its raster copy. A frame that trips a cap must
-        // not switch the whole feature off, or every effect flickers between the traced and the
-        // raster look as the list crosses the bound.
-        gu->glassParticles                 = !!rr.glassParticles;
-
-        gu->twirlPortalNormal = !!rr.portalNormalTwirl;
-    }
-    else
-    {
-        gu->cameraMediaType        = MEDIA_TYPE_VACUUM;
-        gu->reflectRefractMaxDepth = 2;
-
-        gu->indexOfRefractionGlass = 1.52f;
-        gu->indexOfRefractionWater = 1.33f;
-
-        QR_SET_VEC3( gu->waterColorAndDensity, 0.3f, 0.73f, 0.63f );
-        gu->waterColorAndDensity[ 3 ] = 1.0f;
-
-        QR_SET_VEC3( gu->acidColorAndDensity, 0.0f, 0.66f, 0.55f );
-        gu->acidColorAndDensity[ 3 ] = 10.0f;
-
-        gu->forceNoWaterRefraction            = false;
-        gu->waterWaveSpeed                    = 1.0f;
-        gu->waterWaveStrength                 = 1.0f;
-        gu->turbWarpStrength                  = 1.0f;
-        gu->waterTextureDerivativesMultiplier = 1.0f;
-        gu->waterTextureAreaScale             = 1.0f;
-
-        // The fallbacks stand for the defaults a host would otherwise send, so
-        // they are expressed in meters and converted through the frame the
-        // same way SpatialFrame::ConvertDrawFrame does for a real draw.
-        if( !spatialFrame.IsIdentity() )
-        {
-            for( int channel = 0; channel < 3; channel++ )
-            {
-                gu->waterColorAndDensity[ channel ] = spatialFrame.Transmittance( gu->waterColorAndDensity[ channel ] );
-                gu->acidColorAndDensity[ channel ] = spatialFrame.Transmittance( gu->acidColorAndDensity[ channel ] );
-            }
-
-            gu->waterWaveSpeed        *= spatialFrame.Scale();
-            gu->waterTextureAreaScale *= spatialFrame.Scale();
-        }
-
-        gu->noBackfaceReflForNoMediaChange = false;
-        gu->glassBlur                      = false;
-        gu->glassDenoise                   = false;
-        gu->glassParticles                 = false;
-
-        gu->twirlPortalNormal = false;
-    }
+    FillUniformReflectRefract(gu, drawInfo.pReflectRefractParams, spatialFrame);
 
     gu->rayCullBackFaces  = rayCullBackFacingTriangles ? 1 : 0;
     gu->rayLength         = clamp( drawInfo.rayLength, 0.0025f, ( float )MAX_RAY_LENGTH );

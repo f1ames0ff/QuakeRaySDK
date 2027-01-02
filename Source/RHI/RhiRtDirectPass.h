@@ -262,17 +262,22 @@ public:
     // TLAS or the framebuffers are missing, the uniform/vertex-data inputs are missing or in a
     // shape NVRHI's validation refuses, or a light buffer (or a staging buffer of a pending copy)
     // is missing.
-    void Render(nvrhi::ICommandList *pCommandList,
-                uint32_t frameIndex,
-                uint32_t frameId,
-                nvrhi::rt::IAccelStruct *pTopLevel,
-                nvrhi::IBuffer *pUniformBuffer,
-                const RhiRtPrimaryPass::VertexData &vertexData,
-                const Framebuffers *pFramebuffers,
-                uint32_t width,
-                uint32_t height,
-                uint32_t restirMode = 2u,
-                uint32_t sceneFeatureFlags = 0xFFFFFFFFu);
+    struct RenderInputs
+    {
+        nvrhi::ICommandList *pCommandList = nullptr;
+        uint32_t frameIndex = 0u;
+        uint32_t frameId = 0u;
+        nvrhi::rt::IAccelStruct *pTopLevel = nullptr;
+        nvrhi::IBuffer *pUniformBuffer = nullptr;
+        const RhiRtPrimaryPass::VertexData *pVertexData = nullptr;
+        const Framebuffers *pFramebuffers = nullptr;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t restirMode = 2u;
+        uint32_t sceneFeatureFlags = 0xFFFFFFFFu;
+    };
+
+    void Render(const RenderInputs &inputs);
 
     // Drops every slot's image wraps and the sets over them, the per-slot TLAS/uniform/vertex sets
     // and the set-6 wraps and set, and retires them through the frame context's queue. The caller

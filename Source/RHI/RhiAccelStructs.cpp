@@ -820,6 +820,60 @@ RhiAccelStructs::~RhiAccelStructs()
     asManager = nullptr;
 }
 
+namespace
+{
+bool QueryOpacityMicromapFeature(nvrhi::IDevice *pDevice)
+{
+#ifdef NVRHI_VULKAN_OMM_PATCHED
+    return pDevice->queryFeatureSupport(nvrhi::Feature::RayTracingOpacityMicromap);
+#else
+    (void)pDevice;
+    return false;
+#endif
+}
+
+bool WrapStaticGeometryBuffers(nvrhi::IDevice *pDevice,
+                               const VertexCollector &staticCollector,
+                               nvrhi::BufferHandle &outVertex,
+                               nvrhi::BufferHandle &outIndex,
+                               const PrintFunction &print)
+{
+    outVertex = pDevice->createHandleForNativeBuffer(
+        nvrhi::ObjectTypes::VK_Buffer,
+        nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(staticCollector.GetVertexBuffer()))),
+        MakeVertexDataBufferDesc(staticCollector.GetVertexBufferSize(), sizeof(ShVertex),
+                                 true, false,
+                                 "RHI static vertices (unified)"));
+    outIndex = pDevice->createHandleForNativeBuffer(
+        nvrhi::ObjectTypes::VK_Buffer,
+        nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(staticCollector.GetIndexBuffer()))),
+        MakeVertexDataBufferDesc(staticCollector.GetIndexBufferSize(), sizeof(uint32_t),
+                                 false, true,
+                                 "RHI static indices (unified)"));
+    if (outVertex == nullptr || outIndex == nullptr)
+    {
+        print("Warning: RHI: failed to wrap the engine's static geometry buffers, no acceleration "
+              "structures are created");
+        return false;
+    }
+    return true;
+}
+
+template <typename HandleVec, typename ExtractFn>
+void RetireHandleEntries(RhiFrameContext *frameContext, HandleVec &entries, ExtractFn extract)
+{
+    for (auto &entry : entries)
+    {
+        auto &handle = extract(entry);
+        if (handle != nullptr)
+        {
+            frameContext->Retire(std::move(handle));
+        }
+    }
+    entries.clear();
+}
+} // namespace
+
 bool RhiAccelStructs::Create(nvrhi::IDevice *pDevice,
                              RhiFrameContext *pFrameContext,
                              ASManager *pAsManager,
@@ -849,24 +903,10 @@ bool RhiAccelStructs::Create(nvrhi::IDevice *pDevice,
 
     // Unified wraps of the engine's static device-local vertex and index buffers (usable as
     // AS build input, Compute UAV/SRV, Transfer dst, and ShadowMap vertex/index input).
-    nvrhi::BufferHandle staticVertexData = pDevice->createHandleForNativeBuffer(
-        nvrhi::ObjectTypes::VK_Buffer,
-        nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(staticCollector->GetVertexBuffer()))),
-        MakeVertexDataBufferDesc(staticCollector->GetVertexBufferSize(), sizeof(ShVertex),
-                                 true, false,
-                                 "RHI static vertices (unified)"));
-
-    nvrhi::BufferHandle staticIndexData = pDevice->createHandleForNativeBuffer(
-        nvrhi::ObjectTypes::VK_Buffer,
-        nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(staticCollector->GetIndexBuffer()))),
-        MakeVertexDataBufferDesc(staticCollector->GetIndexBufferSize(), sizeof(uint32_t),
-                                 false, true,
-                                 "RHI static indices (unified)"));
-
-    if (staticVertexData == nullptr || staticIndexData == nullptr)
+    nvrhi::BufferHandle staticVertexData;
+    nvrhi::BufferHandle staticIndexData;
+    if (!WrapStaticGeometryBuffers(pDevice, *staticCollector, staticVertexData, staticIndexData, print))
     {
-        print("Warning: RHI: failed to wrap the engine's static geometry buffers, no acceleration "
-              "structures are created");
         return false;
     }
 
@@ -920,11 +960,7 @@ bool RhiAccelStructs::Create(nvrhi::IDevice *pDevice,
     device = pDevice;
     frameContext = pFrameContext;
     asManager = pAsManager;
-#ifdef NVRHI_VULKAN_OMM_PATCHED
-    supportsOpacityMicromap = pDevice->queryFeatureSupport(nvrhi::Feature::RayTracingOpacityMicromap);
-#else
-    supportsOpacityMicromap = false;
-#endif
+    supportsOpacityMicromap = QueryOpacityMicromapFeature(pDevice);
 
     // The vertex-data set (RT set 3) the traced passes read. The static buffers are wrapped a second
     // time, with the stride the StructuredBuffer bindings need and the state the engine's own level
@@ -1211,23 +1247,8 @@ void RhiAccelStructs::RetireStaticSet()
     }
 
     staticBlas.clear();
-    staticOmms.clear();
-    for (StaticChunkBlas &cb : staticChunkBlas)
-    {
-        if (cb.handle != nullptr)
-        {
-            frameContext->Retire(std::move(cb.handle));
-        }
-    }
-    staticChunkBlas.clear();
-    for (nvrhi::rt::OpacityMicromapHandle &omm : staticOmms)
-    {
-        if (omm != nullptr)
-        {
-            frameContext->Retire(std::move(omm));
-        }
-    }
-    staticOmms.clear();
+    RetireHandleEntries(frameContext, staticChunkBlas, [](StaticChunkBlas &cb) -> auto & { return cb.handle; });
+    RetireHandleEntries(frameContext, staticOmms, [](nvrhi::rt::OpacityMicromapHandle &omm) -> auto & { return omm; });
     for (ChunkedFilterLayout &layout : chunkOrderByFilter)
     {
         layout = ChunkedFilterLayout{};
@@ -2541,6 +2562,93 @@ bool RhiAccelStructs::BuildStaticChunkVisibility(nvrhi::ICommandList *pCommandLi
     return true;
 }
 
+namespace
+{
+void ApplyOmmInstanceFlag(nvrhi::rt::InstanceDesc &instDesc, uint32_t filter, bool hasAttachedOmm)
+{
+    if (RhiAccelStructs::ShouldDropForceNoOpaqueForOmm(filter, hasAttachedOmm))
+    {
+        instDesc.flags = static_cast<nvrhi::rt::InstanceFlags>(
+            static_cast<uint32_t>(instDesc.flags) &
+            ~static_cast<uint32_t>(nvrhi::rt::InstanceFlags::ForceNonOpaque));
+    }
+}
+
+void AccumulateStaticMediaFlags(uint32_t mask,
+                                bool isGlassFilter,
+                                bool excludeGlassFromLiquid,
+                                bool &hasGlass,
+                                bool &hasRefract,
+                                bool &hasLiquid)
+{
+    hasGlass |= isGlassFilter;
+    const bool isRefractMask = (mask & INSTANCE_MASK_REFRACT) != 0u;
+    hasRefract |= isRefractMask;
+    hasLiquid |= isRefractMask && (!excludeGlassFromLiquid || ((mask & INSTANCE_MASK_GLASS) == 0u));
+}
+
+struct StaticChunkSplitContext
+{
+    bool active = false;
+    const float *cameraPos = nullptr;
+    const VisibilityChunkDesc *chunks = nullptr;
+    uint32_t chunkCount = 0u;
+    float farDistSq = 0.0f;
+};
+
+bool ShouldSplitChunkToWorld1(const StaticChunkSplitContext &ctx,
+                              uint32_t filter,
+                              uint32_t instanceMask,
+                              uint32_t chunkId)
+{
+    if (!ctx.active || instanceMask != INSTANCE_MASK_WORLD_0 || chunkId >= ctx.chunkCount)
+    {
+        return false;
+    }
+    const bool isWorld0 = (filter & uint32_t(VertexCollectorFilterTypeFlagBits::PV_WORLD_0)) != 0u;
+    const bool isRefract = (filter & uint32_t(VertexCollectorFilterTypeFlagBits::PT_REFRACT)) != 0u;
+    if (!isWorld0 || isRefract)
+    {
+        return false;
+    }
+    return PointToAabbDistanceSq(ctx.cameraPos, ctx.chunks[chunkId].aabbMin, ctx.chunks[chunkId].aabbMax) >
+           ctx.farDistSq;
+}
+
+bool TryResolveCachedFilterTemplate(uint32_t filterId,
+                                    uint32_t filter,
+                                    uint32_t rayCullMaskWorld,
+                                    bool allowGeometryWithSkyFlag,
+                                    VkAccelerationStructureInstanceKHR (&cachedTemplates)[MAX_TOP_LEVEL_INSTANCE_COUNT],
+                                    uint8_t (&templateState)[MAX_TOP_LEVEL_INSTANCE_COUNT])
+{
+    if (templateState[filterId] == 0u)
+    {
+        const bool ok = ASManager::GetTLASInstanceForFilter(
+            filter, rayCullMaskWorld, allowGeometryWithSkyFlag, cachedTemplates[filterId]);
+        templateState[filterId] = ok ? 1u : 2u;
+    }
+    return templateState[filterId] == 1u;
+}
+struct FarChunkSplitInputs
+{
+    bool sceneHasWorld1 = false;
+    bool cullingActive = false;
+    bool hasLastCamera = false;
+    bool staticGenMatches = false;
+    bool hasChunks = false;
+    uint32_t rayCullMaskWorld = 0u;
+};
+
+bool CanSplitFarStaticChunks(const FarChunkSplitInputs &in)
+{
+    return !in.sceneHasWorld1 && in.cullingActive && in.hasLastCamera &&
+           in.staticGenMatches && in.hasChunks &&
+           (in.rayCullMaskWorld & INSTANCE_MASK_WORLD_0) != 0u;
+}
+
+} // namespace
+
 void RhiAccelStructs::AppendPartitionedStaticInstances(const VkAccelerationStructureInstanceKHR &record,
                                                        uint32_t filter,
                                                        uint32_t frameIndex,
@@ -2581,17 +2689,10 @@ void RhiAccelStructs::AppendPartitionedStaticInstances(const VkAccelerationStruc
         geomMeta.isPartitionedLiquid = false;
         RecordStaticInstanceSlot(static_cast<uint32_t>(instances.size()), geomMeta);
         nvrhi::rt::InstanceDesc instDesc = MakeInstanceDesc(record, blasHandle);
-        if (ShouldDropForceNoOpaqueForOmm(filter, blas != nullptr && blas->hasAttachedOmm))
-        {
-            instDesc.flags = static_cast<nvrhi::rt::InstanceFlags>(
-                static_cast<uint32_t>(instDesc.flags) &
-                ~static_cast<uint32_t>(nvrhi::rt::InstanceFlags::ForceNonOpaque));
-        }
+        ApplyOmmInstanceFlag(instDesc, filter, blas != nullptr && blas->hasAttachedOmm);
         instances.push_back(instDesc);
-        hasGlassInstances |= isGlassFilter;
-        const bool isRefractMask = (record.mask & INSTANCE_MASK_REFRACT) != 0u;
-        hasRefractInstances |= isRefractMask;
-        hasLiquidInstances |= isRefractMask && ((record.mask & INSTANCE_MASK_GLASS) == 0u);
+        AccumulateStaticMediaFlags(record.mask, isGlassFilter, true,
+                                   hasGlassInstances, hasRefractInstances, hasLiquidInstances);
     }
 
     if (liquidHandle != nullptr && liquidGeomCount > 0u)
@@ -2614,10 +2715,8 @@ void RhiAccelStructs::AppendPartitionedStaticInstances(const VkAccelerationStruc
         VkAccelerationStructureInstanceKHR liquidRecord = record;
         liquidRecord.flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         instances.push_back(MakeInstanceDesc(liquidRecord, liquidHandle));
-        hasGlassInstances |= isGlassFilter;
-        const bool isRefractMask = (liquidRecord.mask & INSTANCE_MASK_REFRACT) != 0u;
-        hasRefractInstances |= isRefractMask;
-        hasLiquidInstances |= isRefractMask;
+        AccumulateStaticMediaFlags(liquidRecord.mask, isGlassFilter, false,
+                                   hasGlassInstances, hasRefractInstances, hasLiquidInstances);
     }
 }
 
@@ -4678,24 +4777,26 @@ void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
         return;
     }
 
-    const bool sceneHasWorld1 =
-        staticNonMovableFeatures.hasWorld1 || staticMovableFeatures.hasWorld1 ||
-        (frameIndex < MAX_FRAMES_IN_FLIGHT && dynamicFeatures[frameIndex].hasWorld1);
     const VisibilityChunkDesc *chunks = visibilityChunkGraph.GetChunks();
     const uint32_t chunkCount = visibilityChunkGraph.GetChunkCount();
-    const bool splitActive =
-        !sceneHasWorld1 &&
-        visibilityChunkGraph.IsCullingActive() &&
-        hasLastVisibilityCamera &&
-        lastVisibilityStaticGeneration == staticGeneration &&
-        chunks != nullptr && chunkCount > 0u &&
-        (rayCullMaskWorld & INSTANCE_MASK_WORLD_0) != 0u;
+    const FarChunkSplitInputs splitInputs = {
+        staticNonMovableFeatures.hasWorld1 || staticMovableFeatures.hasWorld1 ||
+            (frameIndex < MAX_FRAMES_IN_FLIGHT && dynamicFeatures[frameIndex].hasWorld1),
+        visibilityChunkGraph.IsCullingActive(),
+        hasLastVisibilityCamera,
+        lastVisibilityStaticGeneration == staticGeneration,
+        chunks != nullptr && chunkCount > 0u,
+        rayCullMaskWorld,
+    };
+    const bool splitActive = CanSplitFarStaticChunks(splitInputs);
     if (frameIndex < MAX_FRAMES_IN_FLIGHT)
     {
         secondaryFarChunkSplitActive[frameIndex] = splitActive;
     }
     const float farDist = (performanceTier >= 1u) ? 48.0f : 64.0f;
-    const float farDistSq = farDist * farDist;
+    const StaticChunkSplitContext splitCtx = {
+        splitActive, lastCameraPos, chunks, chunkCount, farDist * farDist
+    };
 
     VkAccelerationStructureInstanceKHR cachedTemplates[MAX_TOP_LEVEL_INSTANCE_COUNT] = {};
     uint8_t templateState[MAX_TOP_LEVEL_INSTANCE_COUNT] = {}; // 0 = unknown, 1 = keep, 2 = skip
@@ -4716,13 +4817,8 @@ void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
             break;
         }
 
-        if (templateState[chunk.filterId] == 0u)
-        {
-            const bool ok = ASManager::GetTLASInstanceForFilter(
-                chunk.filter, rayCullMaskWorld, allowGeometryWithSkyFlag, cachedTemplates[chunk.filterId]);
-            templateState[chunk.filterId] = ok ? 1u : 2u;
-        }
-        if (templateState[chunk.filterId] != 1u)
+        if (!TryResolveCachedFilterTemplate(chunk.filterId, chunk.filter, rayCullMaskWorld,
+                                            allowGeometryWithSkyFlag, cachedTemplates, templateState))
         {
             continue;
         }
@@ -4737,24 +4833,13 @@ void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
                           uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK) |
                           ((chunk.globalGeomBase & uint32_t(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK))
                            << uint32_t(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT));
-        inst.instanceMask = templateInst.mask;
-        if (splitActive &&
-            (chunk.filter & uint32_t(VertexCollectorFilterTypeFlagBits::PV_WORLD_0)) != 0u &&
-            (chunk.filter & uint32_t(VertexCollectorFilterTypeFlagBits::PT_REFRACT)) == 0u &&
-            inst.instanceMask == INSTANCE_MASK_WORLD_0 &&
-            chunk.chunkId < chunkCount &&
-            PointToAabbDistanceSq(lastCameraPos, chunks[chunk.chunkId].aabbMin, chunks[chunk.chunkId].aabbMax) > farDistSq)
-        {
-            inst.instanceMask = INSTANCE_MASK_WORLD_1;
-        }
+        inst.instanceMask =
+            ShouldSplitChunkToWorld1(splitCtx, chunk.filter, templateInst.mask, chunk.chunkId)
+                ? uint32_t(INSTANCE_MASK_WORLD_1)
+                : templateInst.mask;
         inst.instanceContributionToHitGroupIndex = templateInst.instanceShaderBindingTableRecordOffset;
         inst.flags = static_cast<nvrhi::rt::InstanceFlags>(templateInst.flags);
-        if (ShouldDropForceNoOpaqueForOmm(chunk.filter, chunk.hasAttachedOmm))
-        {
-            inst.flags = static_cast<nvrhi::rt::InstanceFlags>(
-                static_cast<uint32_t>(inst.flags) &
-                ~static_cast<uint32_t>(nvrhi::rt::InstanceFlags::ForceNonOpaque));
-        }
+        ApplyOmmInstanceFlag(inst, chunk.filter, chunk.hasAttachedOmm);
         inst.setBLAS(chunk.handle.Get());
         instances.push_back(inst);
         hasGlassInstances |= (chunk.filter & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) ==

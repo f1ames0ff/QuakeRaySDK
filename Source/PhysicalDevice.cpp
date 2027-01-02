@@ -30,6 +30,47 @@
 
 using namespace qray;
 
+namespace
+{
+bool QueryOpacityMicromapSupport(VkPhysicalDevice physDevice,
+                                 VkPhysicalDeviceOpacityMicromapPropertiesEXT &outProps)
+{
+    uint32_t extCount = 0;
+    if (vkEnumerateDeviceExtensionProperties(physDevice, nullptr, &extCount, nullptr) != VK_SUCCESS || extCount == 0)
+    {
+        return false;
+    }
+
+    std::vector<VkExtensionProperties> exts(extCount);
+    vkEnumerateDeviceExtensionProperties(physDevice, nullptr, &extCount, exts.data());
+    const bool hasOmmExt = std::any_of(exts.begin(), exts.end(), [](const VkExtensionProperties &e) {
+        return std::strcmp(e.extensionName, VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) == 0;
+    });
+    if (!hasOmmExt)
+    {
+        return false;
+    }
+
+    VkPhysicalDeviceOpacityMicromapFeaturesEXT ommFeatures{};
+    ommFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 ommFeatures2{};
+    ommFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    ommFeatures2.pNext = &ommFeatures;
+    vkGetPhysicalDeviceFeatures2(physDevice, &ommFeatures2);
+    if (ommFeatures.micromap != VK_TRUE)
+    {
+        return false;
+    }
+
+    outProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 ommProps2{};
+    ommProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    ommProps2.pNext = &outProps;
+    vkGetPhysicalDeviceProperties2(physDevice, &ommProps2);
+    return true;
+}
+} // namespace
+
 PhysicalDevice::PhysicalDevice(VkInstance instance, VkSurfaceKHR surface,
                                const QrayGpuRequirements *pRequirements)
     : physDevice(VK_NULL_HANDLE)
@@ -121,34 +162,7 @@ PhysicalDevice::PhysicalDevice(VkInstance instance, VkSurfaceKHR surface,
 
         vkGetPhysicalDeviceMemoryProperties(physDevice, &memoryProperties);
 
-        uint32_t extCount = 0;
-        if (vkEnumerateDeviceExtensionProperties(physDevice, nullptr, &extCount, nullptr) == VK_SUCCESS && extCount > 0)
-        {
-            std::vector<VkExtensionProperties> exts(extCount);
-            vkEnumerateDeviceExtensionProperties(physDevice, nullptr, &extCount, exts.data());
-            const bool hasOmmExt = std::any_of(exts.begin(), exts.end(), [](const VkExtensionProperties &e) {
-                return std::strcmp(e.extensionName, VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) == 0;
-            });
-            if (hasOmmExt)
-            {
-                VkPhysicalDeviceOpacityMicromapFeaturesEXT ommFeatures{};
-                ommFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT;
-                VkPhysicalDeviceFeatures2 ommFeatures2{};
-                ommFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-                ommFeatures2.pNext = &ommFeatures;
-                vkGetPhysicalDeviceFeatures2(physDevice, &ommFeatures2);
-                if (ommFeatures.micromap == VK_TRUE)
-                {
-                    opacityMicromapSupported = true;
-                    opacityMicromapProperties.sType =
-                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT;
-                    VkPhysicalDeviceProperties2 ommProps2{};
-                    ommProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-                    ommProps2.pNext = &opacityMicromapProperties;
-                    vkGetPhysicalDeviceProperties2(physDevice, &ommProps2);
-                }
-            }
-        }
+        opacityMicromapSupported = QueryOpacityMicromapSupport(physDevice, opacityMicromapProperties);
 
         break;
     }
